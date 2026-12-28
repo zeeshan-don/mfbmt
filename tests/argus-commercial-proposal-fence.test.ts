@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { db } from "../src/lib/db";
+import type { Prisma } from "@prisma/client";
 import { commercialProposalBlock } from "../src/lib/commercial/proposalDispatchEvidence";
 import { provisionalOfferReason } from "../src/lib/unattended/nativeProposalScope";
 import { sendPurchaseOrderById, sendQuotationById } from "../src/lib/commercial/sendFlow";
@@ -108,6 +109,10 @@ describe("a previously materialized owner-approved draft rechecks its recorded n
     // generic outbox claim path which can no longer release a document.
     const spec={type:"HEX_BOLT",diameter:"M24",threadSeries:"METRIC_COARSE",lengthMm:150};
     m.messages.mockResolvedValue([]);
+    // The production global client uses a read-only workbook evidence transaction.
+    // Invoke its real callback with the same tenant-local delegate mocks.
+    const readOnly = {supplierOffer:{findMany:m.tenantOffers},sourcingOfferVersion:{findMany:m.tenantVersions},sourcingMessage:{findMany:m.messages},enquiryItem:{findMany:m.enquiryItems}} as unknown as Prisma.TransactionClient;
+    m.tx.mockImplementation(async (cb:(tx:Prisma.TransactionClient)=>Promise<unknown>) => cb(readOnly));
     m.tenantVersions.mockResolvedValue([{id:"version",enquiryItemId:"item",threadId:"thread",evidenceJson:"{}"}]);
     m.enquiryItems.mockResolvedValue([{id:"item",fastenerSpecJson:JSON.stringify(spec)}]);
     const input={organizationId:"org",enquiryId:"enq",ownerWorkflow:true,offerIds:["offer"],quoteId:"doc"};
@@ -122,7 +127,7 @@ describe("a previously materialized owner-approved draft rechecks its recorded n
     await expect(commercialProposalBlock(db,input)).resolves.toBeNull();
     m.enquiryItems.mockResolvedValue([{id:"item",fastenerSpecJson:JSON.stringify({...spec,material:"CARBON_STEEL",propertyClass:"8.8",finish:"ZINC_PLATED"})}]);
     await expect(commercialProposalBlock(db,input)).resolves.toBeNull();
-    expect(m.claim).not.toHaveBeenCalled();expect(m.transport).not.toHaveBeenCalled();expect(m.tx).not.toHaveBeenCalled();
+    expect(m.claim).not.toHaveBeenCalled();expect(m.transport).not.toHaveBeenCalled();expect(m.tx).toHaveBeenCalledTimes(3);expect(m.tx).toHaveBeenCalledWith(expect.any(Function),{timeout:30000});
   });
   it.each(["stock only", "manual supplier offer", "company-batch offer", "different thread", "different line"] as const)(
     "leaves the ordinary approval/claim gate intact for %s", async (variant) => {

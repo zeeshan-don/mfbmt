@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { governorEnabled, reviewWithGovernor } from "../src/lib/ai/governor";
 import { verifySupplierReply } from "../src/lib/ai/supplierReplyGovernor";
 import { parseOrdinaryQuote } from "../src/lib/procurement/ordinaryMail";
+import { inspectSupplierSource } from "../src/lib/procurement/supplierReplySourceInspection";
 
 vi.mock("../src/lib/ai/governor", () => ({
   governorEnabled: vi.fn(),
@@ -98,13 +99,14 @@ describe("current ordinary supplier term evidence", () => {
     for(const lead of ["2 to 5","5 business days", ""]){expect(parseOrdinaryQuote(source("AED",lead),undefined,"a".repeat(64))).toBeNull();}
     expect(parseOrdinaryQuote(source("AED","5","business days from receipt of PO"),undefined,"a".repeat(64))).toBeNull();
   });
-  it("retains literal unverified currency evidence and rejects missing price/currency or quoted-only source",()=>{
-    // Structural parsing preserves three-letter currency claims literally; it is
-    // not ISO validation or firm price authority. The current case's authorized
-    // currency must separately match in signedOfferAuthority/partnerQuote.
-    const claim=parseOrdinaryQuote(source("ZZZ"),undefined,"a".repeat(64));
-    expect(claim?.lines[0]).toMatchObject({currency:"ZZZ",unitPrice:"12.50"});
-    expect(claim?.lines[0].currency).not.toBe("AED");
+  it("retains literal unverified currency evidence without firm authority and rejects missing price/currency or quoted-only source",async()=>{
+    // Firm normalization requires a supported currency, but native source
+    // inspection must preserve the written values without converting them.
+    const raw=source("ZZZ");
+    expect(parseOrdinaryQuote(raw,undefined,"a".repeat(64))).toBeNull();
+    const observed=await inspectSupplierSource({org:raw.org,enquiryId:"case",threadId:"thread",supplierId:"supplier",sender:raw.sender,mailbox:"procurement@fixture.invalid",connectionId:"box",provider:"GMAIL",requestId:"rfq",nativeId:"opaque"},{provider:"GMAIL",externalMessageId:"fixture-message",from:raw.sender,body:raw.body},raw.body,[],false);
+    expect(observed.pricingEligible).toBe(false);expect(observed.observations).toHaveLength(1);
+    expect(observed.observations[0]).toMatchObject({source:"BODY",literal:expect.arrayContaining(["12.50","ZZZ"]),amount:null,pricingEligible:false});
     for(const p of [source(""),source("AED","5",undefined,""),{...source(),body:"Thanks.\nOn Friday Procurement wrote:\n"+source().body}]) {
       expect(parseOrdinaryQuote(p,undefined,"a".repeat(64))).toBeNull();
     }
