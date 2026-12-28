@@ -2,10 +2,12 @@ import {afterEach,describe,expect,it,vi} from "vitest";
 import {generateKeyPairSync,sign} from "node:crypto";
 import {bodySha} from "../src/lib/procurement/firmEvidenceWire";
 import {procurementRequestSourceVersion} from "../src/lib/procurement/requestSourceVersion";
-import {captureOrdinaryBuyerBindings,partnerAuthorityState,verifiedPartnerOffer,type FirmClient} from "../src/lib/procurement/signedOfferAuthority";
+import {captureOrdinaryBuyerBindings,preserveLegacyOrdinaryIssueStockProof,partnerAuthorityState,verifiedPartnerOffer,type FirmClient} from "../src/lib/procurement/signedOfferAuthority";
 
 vi.mock("../src/lib/tenant",()=>({requireTenantId:async()=>"ws-a"}));
 vi.mock("../src/lib/db",()=>({db:{}}));
+vi.mock("../src/lib/procurement/responsesAgent",()=>({caseRequestSource:async(tx:FirmClient)=>{const m=await tx.message.findFirst({where:{id:"m1"},include:{attachments:true}});return m&&m.body!==null&&bodySha(m.body)===m.bodyHash?{data:{sourceId:m.id,sourceVersion:procurementRequestSourceVersion(m)},version:procurementRequestSourceVersion(m)}:{data:null};}}));
+vi.mock("../src/lib/unattended/planning",()=>({nativeFreezeReceiptKey:(id:string)=>"fixture-freeze:"+id,nativeFrozenDraftProof:async(tx:FirmClient)=>bodySha((await tx.sourcingMessage.findFirst({where:{kind:"RFQ_INITIAL"}}))!.decisionJson)}));
 afterEach(()=>vi.unstubAllEnvs());
 
 const org="ws-a",buyer="buyer@buyer.test",seller="sales@supplier.test",sales="sales@argus.test",proc="proc@argus.test",wording="M8 flat washer DIN 125 A zinc-plated steel";
@@ -27,13 +29,15 @@ function fixture(literalWording=wording){
  const body="Quotation for RFQ",claim={iss:"supplier.test",sub:seller,aud:"argus-procurement:"+org,jti:"raw-id",iat:Math.floor(receivedAt.valueOf()/1000),nbf:Math.floor(receivedAt.valueOf()/1000),exp:Math.floor((now+3600_000)/1000),version:1,sellerAddress:seller,rfqRef:"ENQ1",threadRef:"TOKEN1",quoteNumber:"Q1",revision:1,leadBasis:"CALENDAR_DAYS_FROM_RECEIPT_OF_PO",bodySha256:bodySha(body),destination:"Warehouse A",paymentTerms:"NET 30",freight:"INCLUDED_IN_UNIT_PRICE",duty:"INCLUDED_IN_UNIT_PRICE",tax:"EXPLICITLY_ZERO",completeDeliveredBasis:true,lines:[{lineNo:2,wording,sellerSku:rel.sku,canonicalDescription:wording,unit:"PCS",quantity:12,available:12,moq:1,pack:1,unitPrice:"2",currency:"AED",leadDays:2,deviations:"NONE"}]};
  const evidence=()=>JSON.stringify({kind:"ORDINARY_DOMAIN_MAIL_V1",domain:"supplier.test",rawDigest:claim.jti,attachmentDigest:null,claim});
  const event={receivedAt,senderAddress:proc,recipient:seller,body};
- const req={sentAt,createdAt:new Date(now-70_000),outboundMessageId:"out1",providerMessageId:"provider1",operationKey:"op1",decisionJson:JSON.stringify({rfqLineSnapshot:[frozen]})};
+ const plan={id:"plan1",planJson:JSON.stringify({synthetic:true}),hash:bodySha(JSON.stringify({synthetic:true}))};let freezeProof:string|null=null;const companion=new Map<string,string>();
+ const req={id:"req1",organizationId:org,enquiryId:"e1",kind:"RFQ_INITIAL",status:"SENT",recipient:seller,senderAddress:proc,sentAt,createdAt:new Date(now-70_000),outboundMessageId:"out1",providerMessageId:"provider1",operationKey:"rfq-initial:plan1:s1",decisionJson:JSON.stringify({rfqLineSnapshot:[frozen],planHash:plan.hash,responsesOutreachGrant:"recording"})};
  let catalogue:string|null=null,ordinary=true,stock=[{quantityOnHand:0,quantityReserved:0,lastUpdatedAt:old}],products=[p],relations=[rel],duplicate=1;
  const thread={id:"t1",supplierId:"s1",correlationToken:"TOKEN1"};
  const tx={
   auditLog:{findFirst:vi.fn(async()=>null)},
-  appSetting:{findFirst:vi.fn(async({where}:{where:{key:string;organizationId:string}})=>where.organizationId!==org?null:where.key==="procurement.agent.v1"?{value:JSON.stringify(policy)}:where.key==="procurement.partner.reply.v1:v1"?{value:evidence()}:where.key==="procurement.partner.buyer.v1:"+bodySha(buyer)&&catalogue!==null?{value:catalogue}:null)},
-  sourcingMessage:{findFirst:vi.fn(async({where}:{where:{kind:string}})=>where.kind==="PROCUREMENT_AGENT_REPLY"?{...event,decisionJson:JSON.stringify({replyId:"r1",nativeId:"native1",connectionId:"proc-box",provider:"GMAIL",requestId:"req1",complete:true,ordinary,proofDigest:bodySha(evidence())})}:req)},
+  appSetting:{findFirst:vi.fn(async({where}:{where:{key:string;organizationId:string}})=>where.organizationId!==org?null:where.key==="fixture-freeze:plan1"&&freezeProof?{value:freezeProof}:companion.has(where.key)?{value:companion.get(where.key)}:where.key==="procurement.agent.v1"?{value:JSON.stringify(policy)}:where.key==="procurement.partner.reply.v1:v1"?{value:evidence()}:where.key==="procurement.partner.buyer.v1:"+bodySha(buyer)&&catalogue!==null?{value:catalogue}:null),create:vi.fn(async({data}:{data:{key:string;value:string}})=>{companion.set(data.key,data.value);return data})},
+  sourcingMessage:{findFirst:vi.fn(async({where}:{where:{kind:string}})=>where.kind==="PROCUREMENT_AGENT_REPLY"?{...event,decisionJson:JSON.stringify({replyId:"r1",nativeId:"native1",connectionId:"proc-box",provider:"GMAIL",requestId:"req1",complete:true,ordinary,proofDigest:bodySha(evidence())})}:req),findMany:vi.fn(async()=>[req])},
+  sourcingOutreachPlan:{findFirst:vi.fn(async()=>plan)},
   supplierThread:{findFirst:vi.fn(async()=>thread)},supplierEmailReply:{findFirst:vi.fn(async()=>({supplierId:"s1"}))},supplierThreadLine:{findFirst:vi.fn(async()=>({requestedQty:12,unit:"pcs"}))},
   mailboxConnection:{findFirst:vi.fn(async()=>({id:"box1"}))},enquiry:{findFirst:vi.fn(async()=>enquiry)},
   message:{findFirst:vi.fn(async()=>m)},enquiryItem:{findFirst:vi.fn(async()=>item),count:vi.fn(async()=>duplicate)},contact:{findFirst:vi.fn(async()=>({id:"customer1"}))},
@@ -42,8 +46,8 @@ function fixture(literalWording=wording){
   inventoryStock:{findMany:vi.fn(async()=>stock)},sourcingOfferVersion:{findFirst:vi.fn(async()=>({id:"offer1"}))}
  };
  const client=tx as unknown as FirmClient;
- return {tx,client,policy,m,item,p,rel,sp,claim,req,enquiry,old,earlier,receivedAt,now,stock,verify:()=>verifiedPartnerOffer(client,k),
-  freeze:async()=>{const b=await captureOrdinaryBuyerBindings(client,{org,enquiryId:k.enquiryId,supplierId:"s1",sender:seller,sourceVersion:sv,lines:[frozen],boundAt:new Date(now-80_000)});req.decisionJson=JSON.stringify({rfqLineSnapshot:[frozen],ordinaryBuyerBindings:b});return b;},catalogue:(v:string|null)=>{catalogue=v},ordinary:(v:boolean)=>{ordinary=v},products:(v:typeof products)=>{products=v},relations:(v:typeof relations)=>{relations=v},duplicate:(v:number)=>{duplicate=v},stockRows:(v:typeof stock)=>{stock=v}};
+ return {tx,client,policy,m,item,p,rel,sp,claim,req,enquiry,old,earlier,receivedAt,now,stock,companion,seal:()=>{freezeProof=bodySha(req.decisionJson)},verify:()=>verifiedPartnerOffer(client,k),
+  freeze:async()=>{const b=await captureOrdinaryBuyerBindings(client,{org,enquiryId:k.enquiryId,supplierId:"s1",sender:seller,sourceVersion:sv,lines:[frozen],boundAt:new Date(now-80_000)});req.decisionJson=JSON.stringify({rfqLineSnapshot:[frozen],ordinaryBuyerBindings:b,planHash:plan.hash,responsesOutreachGrant:"recording"});freezeProof=bodySha(req.decisionJson);return b;},catalogue:(v:string|null)=>{catalogue=v},ordinary:(v:boolean)=>{ordinary=v},products:(v:typeof products)=>{products=v},relations:(v:typeof relations)=>{relations=v},duplicate:(v:number)=>{duplicate=v},stockRows:(v:typeof stock)=>{stock=v}};
 }
 function signedCatalogue(f:ReturnType<typeof fixture>,conflict=false){
  const key=generateKeyPairSync("ed25519"),sec=Math.floor(f.now/1000),iat=sec-180;
@@ -145,4 +149,19 @@ it("an exact authored maker/part literal still does not authorize an unbound sel
  expect(await f.freeze()).toHaveLength(1);expect(await f.verify()).toMatchObject({productId:f.p.id});
  f.claim.lines[0].sellerSku="SPE-1670-OTHER";
  expect(await f.verify()).toBeNull(); // authenticated seller reply cannot change crosswalk
+});
+
+it("preserves prospective issue proof across unchanged current stock refresh, rejects changed current quantity and tampered frozen proof",async()=>{
+ vi.stubEnv("ARGUS_COMMERCIAL_EVIDENCE_PUBLIC_KEYS","");const f=fixture();const b=await f.freeze();expect(b[0]?.issueStockProof).toMatchObject({basis:"PHYSICAL_MATCH",productId:"p1",fromStock:0,toSource:12});const initial=await f.verify();expect(initial).not.toBeNull();
+ const stock=JSON.parse(f.item.matchedStockJson);const refreshed=new Date(f.now-1000);f.item.inventoryCheckedAt=refreshed;f.item.matchedStockJson=JSON.stringify({...stock,coverage:{...stock.coverage,checkedAt:refreshed.toISOString()}});expect((await f.verify())?.catalogueDigest).toBe(initial?.catalogueDigest);
+ f.stock[0].quantityOnHand=1;expect(await f.verify()).toBeNull();f.stock[0].quantityOnHand=0;expect(await f.verify()).not.toBeNull();
+ f.item.matchedStockJson=JSON.stringify({...stock,coverage:{...stock.coverage,checkedAt:refreshed.toISOString(),productId:"wrong-product"}});expect(await f.verify()).toBeNull();f.item.matchedStockJson=JSON.stringify({...stock,coverage:{...stock.coverage,checkedAt:refreshed.toISOString()}});
+ const packet=JSON.parse(f.req.decisionJson);packet.ordinaryBuyerBindings[0].issueStockProof.checkedAt=new Date(f.now-100_000).toISOString();f.req.decisionJson=JSON.stringify(packet);expect(await f.verify()).toBeNull();
+});
+it("appends authentic legacy issue proof before refresh exactly once and never recovers missing proof after refresh",async()=>{
+ vi.stubEnv("ARGUS_COMMERCIAL_EVIDENCE_PUBLIC_KEYS","");const f=fixture();await f.freeze();const packet=JSON.parse(f.req.decisionJson);delete packet.ordinaryBuyerBindings[0].issueStockProof;f.req.decisionJson=JSON.stringify(packet);f.seal();const old=f.req.decisionJson,initial=await f.verify();expect(initial).not.toBeNull();
+ await preserveLegacyOrdinaryIssueStockProof(f.client,org,k.enquiryId,[k.itemId]);expect(f.companion.size).toBe(1);expect(f.req.decisionJson).toBe(old);
+ const at=new Date(f.now-1000),stock=JSON.parse(f.item.matchedStockJson);f.item.inventoryCheckedAt=at;f.item.matchedStockJson=JSON.stringify({...stock,coverage:{...stock.coverage,checkedAt:at.toISOString()}});expect((await f.verify())?.catalogueDigest).toBe(initial?.catalogueDigest);
+ await preserveLegacyOrdinaryIssueStockProof(f.client,org,k.enquiryId,[k.itemId]);expect(f.companion.size).toBe(1);
+ const [key,v]=[...f.companion][0];const rv=JSON.parse(v);rv.proof.checkedAt=new Date(f.now-100_000).toISOString();f.companion.set(key,JSON.stringify(rv));expect(await f.verify()).toBeNull();f.companion.clear();expect(await f.verify()).toBeNull();await preserveLegacyOrdinaryIssueStockProof(f.client,org,k.enquiryId,[k.itemId]);expect(f.companion.size).toBe(0);expect(f.req.decisionJson).toBe(old);
 });
