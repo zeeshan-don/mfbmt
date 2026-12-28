@@ -86,7 +86,7 @@ const q=JSON.parse(String(init.body)) as RecordedProviderRequest,menu=q.tools.ma
  });
  resetRecordedTransportMessages();configureRecordingTransport({mode:"record"});
  try{await runWithTenant({organizationId:org,source:"test"},async()=>{
-  await db.user.findFirstOrThrow({where:{role:"OWNER"}});const boxes=[await db.mailboxConnection.findFirstOrThrow({where:{role:"SALES"}}),await db.mailboxConnection.findFirstOrThrow({where:{role:"PROCUREMENT"}})];
+  const owner=await db.user.findFirstOrThrow({where:{role:"OWNER"}}),boxes=[await db.mailboxConnection.findFirstOrThrow({where:{role:"SALES"}}),await db.mailboxConnection.findFirstOrThrow({where:{role:"PROCUREMENT"}})];
   caseId=original.enquiryId!;const id=caseId;
   const priorRows=await db.enquiryItem.findMany({where:{enquiryId:id,retiredAt:null},orderBy:{lineNo:"asc"}});
   expect(priorRows.map(r=>[r.description,r.quantity,r.unit])).toEqual(products.map(p=>[p.description,p.quantity,"pcs"]));
