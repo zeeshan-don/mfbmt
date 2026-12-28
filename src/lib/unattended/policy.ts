@@ -1,3 +1,4 @@
+import type {Prisma} from "@prisma/client";
 import { db } from "../db";
 import { requireTenantId } from "../tenant";
 import { writeAudit } from "../audit";
@@ -126,6 +127,10 @@ export async function ensureDefaultSourcingPolicyForActiveOrganization(): Promis
   return created.count === 1;
 }
 
+/** Read existing policy without default creation for read-only previews. */
+export async function readExistingSourcingPolicy(client:Pick<Prisma.TransactionClient,"sourcingPolicy">,organizationId:string){
+  const row=await client.sourcingPolicy.findFirst({where:{organizationId}});return row?normalizePolicy(row as unknown as SourcingPolicyRecord):null;
+}
 export async function getSourcingPolicy(): Promise<SourcingPolicyRecord | null> {
   let row = await db.sourcingPolicy.findFirst();
   if (!row && (await ensureDefaultSourcingPolicyForActiveOrganization())) row = await db.sourcingPolicy.findFirst();

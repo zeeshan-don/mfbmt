@@ -142,6 +142,8 @@ export function exactRecoveryBuyerEvidence(s:ValidScope){
 }
 type State={email?:boolean;phase:"NEW"|"ACCEPTED"|"DRAFTED"|"COUNTER";counter?:{id?:string;call:string;args:string;code:string};calls:number;ids:string[];terminal?:{id?:string;call:string;review:string}};
 export const caseBuyerTools=[read,save,explicit,counter,prepare];
+/** Same scope-bound redacted packet used by explicit read and subsequent verified-read frames. */
+export function currentBuyerSourcePacket(s:ValidScope){return ({sourceVersion:s.s.hash,body:s.event.body.replace(/[\w.+-]+@[\w.-]+/g,"[contact withheld]"),directQuoteParent:s.s.directQuoteParent===true,exactIssuedQuoteContext:s.s.directQuoteParent===true||!!s.s.issuedQuoteContext,...(s.purchaseDocument?{purchaseDocument:{filename:s.s.purchaseDocument?.filename,sourceDigest:s.s.purchaseDocument?.textDigest,text:s.purchaseDocument.text.replace(/[\w.+-]+@[\w.-]+/g,"[contact withheld]")}}:{}),quote:{number:s.q.quoteNumber,version:s.q.version,currency:s.q.currency,payment:s.q.paymentTerms,delivery:s.q.deliveryTerms,address:s.q.deliveryAddress,tax:s.q.taxAmount,lines:s.q.items.map((l,i)=>({ref:"QT-ITEM-"+(i+1),description:l.description,quantity:l.quantity,unit:l.unit,unitPrice:l.unitPrice}))}});}
 export {scope as caseBuyerScope};
 export async function runResponsesBuyer(j:Job,step?:CaseStep){
  if(!hasRegisteredCaseStep(step))return {ok:true,message:"PROCUREMENT_V1_EXECUTION_RETIRED: Native buyer event worker required."};
@@ -175,7 +177,7 @@ export async function runResponsesBuyer(j:Job,step?:CaseStep){
   const c=turnOut.calls[0];let data:unknown;try{data=JSON.parse(c.arguments)}catch{}
   let result:{ok:boolean;code:string;data?:unknown;recordIds?:string[];}={ok:false,code:"TOOL_SCOPE_OR_SOURCE_INVALID"};
   if(c.name==="read_customer_acceptance"&&data&&typeof data==="object"&&!Array.isArray(data)&&Object.keys(data).length===0){
-   const packet=await leased(async(tx,s)=>({sourceVersion:s.s.hash,body:s.event.body.replace(/[\w.+-]+@[\w.-]+/g,"[contact withheld]"),directQuoteParent:s.s.directQuoteParent===true,exactIssuedQuoteContext:s.s.directQuoteParent===true||!!s.s.issuedQuoteContext,...(s.purchaseDocument?{purchaseDocument:{filename:s.s.purchaseDocument?.filename,sourceDigest:s.s.purchaseDocument?.textDigest,text:s.purchaseDocument.text.replace(/[\w.+-]+@[\w.-]+/g,"[contact withheld]")}}:{}),quote:{number:s.q.quoteNumber,version:s.q.version,currency:s.q.currency,payment:s.q.paymentTerms,delivery:s.q.deliveryTerms,address:s.q.deliveryAddress,tax:s.q.taxAmount,lines:s.q.items.map((l,i)=>({ref:"QT-ITEM-"+(i+1),description:l.description,quantity:l.quantity,unit:l.unit,unitPrice:l.unitPrice}))}}));if(packet){readBefore=true;result={ok:true,code:"CURRENT_BUYER_RESPONSE",data:packet};}
+   const packet=await leased(async(tx,s)=>currentBuyerSourcePacket(s));if(packet){readBefore=true;result={ok:true,code:"CURRENT_BUYER_RESPONSE",data:packet};}
   }else if(c.name==="record_customer_acceptance"&&readBefore&&pre.phase==="NEW"){
    const candidate=await leased(async(tx,s)=>{const source=nativePurchase(s,data);if(!source)return null;return {...source,s:s.s,buyer:s.event.recipient,box:s.event.senderAddress!,body:s.event.body,at:s.event.receivedAt!,attachment:s.purchaseDocument?.attachment};});
    if(candidate){const x=candidate,n=x.s,receipt={version:1 as const,provider:n.provider,providerReceivedAt:x.at.toISOString(),externalMessageId:n.external,quotationId:n.quote,quotationVersion:n.version,quotationProviderMessageId:n.parent,buyer:x.buyer,mailboxAddress:x.box};

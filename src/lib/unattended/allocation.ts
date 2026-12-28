@@ -11,7 +11,7 @@ import { writeAudit } from "../audit";
 import { parseJson, stringifyJson } from "../json";
 import { sourcingNow } from "./clock";
 import { companyQuantityOfferFence, quantityHoldReason, staleOfferReason } from "./company-quantity-offer-fence";
-import { getSourcingPolicy, isCompanyRoundMode, type SourcingPolicyRecord } from "./policy";
+import { getSourcingPolicy, readExistingSourcingPolicy, isCompanyRoundMode, type SourcingPolicyRecord } from "./policy";
 import {
   solveDeliveredBasket,
   toMinor,
@@ -272,7 +272,7 @@ export async function computeAllocationCandidate(
   preview?: AllocationPreview;
 }> {
   const client = options.client ?? db;
-  const policy = await getSourcingPolicy();
+  const policy = options.preview?await readExistingSourcingPolicy(client,await (await import("../tenant")).requireTenantId()):await getSourcingPolicy();
   if (!policy) throw new Error("Sourcing policy not found.");
   const now = sourcingNow();
   const enquiry = await client.enquiry.findUnique({
