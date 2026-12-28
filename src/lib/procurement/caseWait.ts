@@ -119,6 +119,13 @@ async function clarificationSentProof(tx:Prisma.TransactionClient,org:string,enq
 }
 /** Suppress an already-sent clarification source read only after exact durable provider receipt. */
 export async function clarificationSent(tx:Prisma.TransactionClient,org:string,enquiry:string,original:{id:string;kind:string;decisionJson:string},history:readonly {event:string;version:string;action:string;code:string;ok:boolean;refs:string[]}[]){return !!await clarificationSentProof(tx,org,enquiry,original,history);}
+/** An exact already-issued clarification covers the entire event only when
+ * every current requested line was asked about. A partial useful reply stays actionable. */
+export async function clarificationCoversUnverifiedEvent(tx:Prisma.TransactionClient,org:string,enquiry:string,original:{id:string;kind:string;decisionJson:string},history:readonly {event:string;version:string;action:string;code:string;ok:boolean;refs:string[]}[],currentLineIds:readonly string[]){
+ const d=parseJson<{ordinary?:boolean;proofDigest?:string;replyId?:string}>(original.decisionJson,{});if(d.ordinary!==true||d.proofDigest||!d.replyId||!currentLineIds.length)return false;
+ const proof=await clarificationSentProof(tx,org,enquiry,original,history);if(!proof||proof.required.length!==currentLineIds.length||new Set(currentLineIds).size!==currentLineIds.length||currentLineIds.some(id=>!proof.required.includes(id)))return false;
+ return !await tx.sourcingOfferVersion.findFirst({where:{organizationId:org,enquiryId:enquiry,threadId:proof.d.threadId,sourceReplyId:d.replyId,status:"VALID",eligible:true},select:{id:true}});
+}
 async function clarificationAnswered(tx:Prisma.TransactionClient,org:string,enquiry:string,original:{id:string;kind:string;decisionJson:string},sources:readonly {id:string;kind:string;decisionJson:string}[],history:readonly {event:string;version:string;action:string;code:string;ok:boolean;refs:string[]}[]){
  const proof=await clarificationSentProof(tx,org,enquiry,original,history);if(!proof)return false;const {d,sent,thread,required}=proof;
  const parent=(v:string|null|undefined)=>v?.trim().replace(/^<|>$/g,"");

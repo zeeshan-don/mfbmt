@@ -36,7 +36,7 @@ const warehouseTimer:ToolSpec={type:"function",name:"schedule_warehouse_recheck"
 type Stored={calls?:number;nextAt?:string;boundMedia?:Record<string,string>;unknownStockCount?:number;probe?:unknown;probeRounds?:number;sourceVersion?:string;read?:boolean;demand?:boolean;stock?:boolean;pricedStock?:string;researched?:boolean;ranked?:string;rfq?:boolean;boundStockDraft?:string;uncheckedRows?:number;remainingInputs?:number;sourceAccountingUnverified?:boolean};
 import {restrictToRevisedRead,type NewRevisionRead} from "./caseCommercialRevision";
 import {protectBoundQuote} from "./caseIssuedQuote";
-import {caseWaitProofs,clarificationSent,parkForPendingOwnerDecision,parkForVerifiedCounterRevision,parkForBoundCustomerQuote} from "./caseWait";
+import {caseWaitProofs,clarificationSent,clarificationCoversUnverifiedEvent,parkForPendingOwnerDecision,parkForVerifiedCounterRevision,parkForBoundCustomerQuote} from "./caseWait";
 import {soleBuyerWorkbookCover} from "./buyerOfficeRequestScope";
 import {ordinaryOfferWorklist} from "./supplierOfferProgress";
 export const pausedIntakeActions=new Set(["read_request","inspect_original_attachment","record_case_disposition","save_extracted_demand"]);
@@ -251,6 +251,7 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
    if(clarification){supplierProgress.push(clarification);add(x.id,clarification.sourceVersion,"supplier",[(await import("./nativeSupplierClarification")).nativeClarificationTool]);}
    const nativeCount=Number((await tx.appSetting.findFirst({where:{organizationId:tenant,key:"procurement.reply.budget:"+x.id},select:{value:true}}))?.value??0);if(!Number.isInteger(nativeCount)||nativeCount>=12)continue;
    const p=await caseSupplierScope(tx,tenant,ej);if(!p)continue;
+   if(!p.d.proofDigest&&p.d.ordinary&&!p.ordinaryRows.length&&await clarificationCoversUnverifiedEvent(tx,tenant,enq,x,m.history,p.lines.map(l=>l.id)))continue;
    const st=await tx.appSetting.findFirst({where:{organizationId:tenant,key:"procurement.reply.result:"+x.id}});
    const receipt=parseJson<{sourceVersion?:string;phase?:string;recordIds?:string[];plan?:unknown;boundQuote?:string;negotiationId?:string}>(st?.value??null,{});
    const accepted=p.d.ordinary?await tx.sourcingOfferVersion.findMany({where:{organizationId:tenant,enquiryId:enq,threadId:p.thread.id,sourceReplyId:p.d.replyId},select:{id:true,enquiryItemId:true,evidenceJson:true,offeredDescription:true,unitPrice:true,currency:true}}):[];
@@ -286,6 +287,7 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
    add(x.id,p.s.hash,"buyer",[...(!read&&!accepted?[get]:[]),...(read&&!accepted?[po,explicit,counter]:[]),...(accepted?[prepare]:[])]);
   }
  }
+ if(buyerReads.length&&ready&&s.read&&s.demand){f.operations=f.operations.map(o=>o.eventId===src.data!.sourceId&&o.spec.name==="read_request"?{...o,spec:{...o.spec,description:"Read the original enquiry only if needed to resolve a discrepancy with the current authenticated buyer event. The durable current buyer packet and issued quote are the authoritative acceptance evidence; do not reread unchanged original demand by default."}}:o);}
  f.facts={...f.facts,...(buyerPackets.length?{currentBuyerPackets:buyerPackets}:{}),...(costScopes.length?{supplierCommercialCostScopes:costScopes}:{}),...(supplierProgress.length?{supplierOfferProgress:supplierProgress}:{}),recent:m.history.filter(r=>f.events.some(e=>e.id===r.event&&e.version===r.version)).slice(-18)};
  const reminders=ready&&available&&triage==="DEMAND"&&!pairPending&&!src.data.readOnlyHeldReplay&&src.data.allowNonbindingRfq&&f.events.some(e=>e.id===src.data!.sourceId&&e.lane==="request")?await(await import("./nativeSupplierReminder")).nativeReminderCandidates(tx,tenant,enq,src.data.sourceId,src.version):[];
  const dueReminders=reminders.filter(r=>Date.parse(r.dueAt)<=Date.now());
