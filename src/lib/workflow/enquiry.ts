@@ -117,22 +117,29 @@ async function resolveContact(input: {
     ...(input.phone ? [{ phone: input.phone }] : []),
     ...(input.email ? [{ email: input.email }] : []),
   ];
-  const existing = or.length > 0 ? await db.contact.findFirst({ where: { OR: or } }) : null;
-  if (existing) {
-    const patch: Record<string, string> = {};
-    if (input.phone && !existing.phone) patch.phone = input.phone;
-    if (input.email && !existing.email) patch.email = input.email;
-    if (Object.keys(patch).length === 0) return existing;
-    return db.contact.update({ where: { id: existing.id }, data: patch });
-  }
-  return db.contact.create({
-    data: {
-      name: input.identityLabel ?? input.fromName ?? null,
-      phone: input.phone || null,
-      email: input.email || null,
-      kind: "UNKNOWN",
-    },
-  });
+  // Serialize inbound contact resolution within its tenant before reading the
+  // non-unique identity columns. Do not merge historical duplicates or grant
+  // identity authority: native admission still checks ambiguity independently.
+  const org = await requireTenantId();
+  return db.$transaction(async tx => {
+    await tx.$queryRaw`SELECT "id" FROM "Organization" WHERE "id"=${org} FOR UPDATE`;
+    const existing = or.length > 0 ? await tx.contact.findFirst({ where: { OR: or } }) : null;
+    if (existing) {
+      const patch: Record<string, string> = {};
+      if (input.phone && !existing.phone) patch.phone = input.phone;
+      if (input.email && !existing.email) patch.email = input.email;
+      if (Object.keys(patch).length === 0) return existing;
+      return tx.contact.update({ where: { id: existing.id }, data: patch });
+    }
+    return tx.contact.create({
+      data: {
+        name: input.identityLabel ?? input.fromName ?? null,
+        phone: input.phone || null,
+        email: input.email || null,
+        kind: "UNKNOWN",
+      },
+    });
+  }, { isolationLevel: "ReadCommitted" });
 }
 
 /**
