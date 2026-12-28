@@ -3,18 +3,17 @@ import { randomUUID } from "node:crypto";
 
 const RUN = randomUUID().slice(0, 8);
 
-let db: any;
-let rawDb: any;
-let runWithTenant: any;
-let enqueueJob: any;
-let runNextJob: any;
-let JOB_TYPES: any;
-let saveIntegration: any;
+let db: typeof import("../src/lib/db")["db"];
+let rawDb: typeof import("../src/lib/db-base")["rawDb"];
+let runWithTenant: typeof import("../src/lib/tenant")["runWithTenant"];
+let enqueueJob: typeof import("../src/lib/workflow/jobs")["enqueueJob"];
+let runNextJob: typeof import("../src/lib/workflow/process")["runNextJob"];
+let JOB_TYPES: typeof import("../src/lib/constants")["JOB_TYPES"];
+let saveIntegration: typeof import("../src/lib/integrations/store")["saveIntegration"];
 
 let organizationId = "org_mfbmt";
 let enquiryId = "";
 let itemId = "";
-let supplierId = "";
 let independentSupplierId = "";
 
 beforeAll(async () => {
@@ -30,9 +29,8 @@ beforeAll(async () => {
 
   organizationId = process.env.TEST_ORGANIZATION_ID ?? "org_mfbmt";
   await runWithTenant({ organizationId, source: "test" }, async () => {
-    const supplier = await db.supplier.create({ data: { organizationId, name: `Sent Sync Supplier ${RUN}`, email: `sent-${RUN}-supplier@supplier.example`, status: "ACTIVE", identityStatus: "VERIFIED", lastQuotedAt: new Date(Date.now() + 60_000) } });
+    await db.supplier.create({ data: { organizationId, name: `Sent Sync Supplier ${RUN}`, email: `sent-${RUN}-supplier@supplier.example`, status: "ACTIVE", identityStatus: "VERIFIED", lastQuotedAt: new Date(Date.now() + 60_000) } });
     const independentSupplier = await db.supplier.create({ data: { organizationId, name: `Sent Sync Independent ${RUN}`, email: `sent-${RUN}-independent@supplier.example`, status: "ACTIVE", identityStatus: "VERIFIED", lastQuotedAt: new Date("2030-01-01T00:00:00Z") } });
-    supplierId = supplier.id;
     independentSupplierId = independentSupplier.id;
     const enquiry = await db.enquiry.create({ data: { organizationId, publicRef: `ENQ-SENT-${RUN.toUpperCase()}`, channel: "MANUAL", rawText: "Sent items sync", customerName: "Sent Buyer", currency: "AED", status: "SOURCING" } });
     enquiryId = enquiry.id;
@@ -115,8 +113,8 @@ function sentMessage(externalId: string, subjectExtra = "") {
   };
 }
 
-function mockFetchFor(sentMessages: any[]) {
-  vi.stubGlobal("fetch", vi.fn(async (input: any) => {
+function mockFetchFor(sentMessages: ReturnType<typeof sentMessage>[]) {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
     if (url.includes("/messages/") && !url.includes("delta")) {
       const id = decodeURIComponent(url.split("/messages/")[1]?.split("?")[0] ?? "");
@@ -124,7 +122,7 @@ function mockFetchFor(sentMessages: any[]) {
       return new Response(JSON.stringify(message), { status: 200, headers: { "Content-Type": "application/json" } });
     }
     if (url.includes("sentitems")) {
-      return new Response(JSON.stringify({ value: sentMessages.map(({ body, ...rest }) => rest), "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$deltatoken=sent-cursor-new" }), { status: 200, headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify({ value: sentMessages.map(({ body: _body, ...rest }) => rest), "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$deltatoken=sent-cursor-new" }), { status: 200, headers: { "Content-Type": "application/json" } });
     }
     return new Response(JSON.stringify({ value: [], "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=inbox-cursor-new" }), { status: 200, headers: { "Content-Type": "application/json" } });
   }));
@@ -134,7 +132,7 @@ async function runSync() {
   const job = await runWithTenant({ organizationId, source: "test" }, () =>
     enqueueJob({ type: JOB_TYPES.SYNC_EMAIL, payload: { trigger: "poll" }, idempotencyKey: `sent-sync-${randomUUID()}`, maxAttempts: 3 }),
   );
-  let result: any;
+  let result: Awaited<ReturnType<typeof runNextJob>> | undefined;
   for (let attempt = 0; attempt < 10; attempt += 1) {
     result = await runNextJob(`test-worker-${RUN}`);
     if (!result?.ran) break;
@@ -150,28 +148,27 @@ describe("outlook sent items sync", () => {
     const messages = await runWithTenant({ organizationId, source: "test" }, () =>
       db.procurementEmailMessage.findMany({ where: { organizationId, enquiryId } }),
     );
-    expect(messages.some((m: any) => m.status === "LINKED")).toBe(true);
+    expect(messages.some((m) => m.status === "LINKED")).toBe(true);
 
-    let independentQuote = false;
     for (let attempt = 0; attempt < 60; attempt += 1) {
       const count = await runWithTenant({ organizationId, source: "test" }, () => db.supplierQuote.count({ where: { enquiryItemId: itemId } }));
-      if (count > 1) { independentQuote = true; break; }
+      if (count > 1) break;
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
     const allQuotes = await runWithTenant({ organizationId, source: "test" }, () => db.supplierQuote.findMany({ where: { enquiryItemId: itemId }, select: { id: true, supplierId: true, status: true } }));
     expect(allQuotes.length).toBeGreaterThan(1);
-    expect(allQuotes.some((quote: any) => quote.status !== "SENT")).toBe(true);
+    expect(allQuotes.some((quote) => quote.status !== "SENT")).toBe(true);
   });
 
   it("a replay starts no check", async () => {
     // Reset cursor so the same message is returned again.
     await runWithTenant({ organizationId, source: "test" }, async () => {
       const integration = await db.integration.findFirst({ where: { organizationId, key: "MICROSOFT365" } });
-      const config = JSON.parse(integration.configJson);
+      const config = JSON.parse(integration!.configJson!);
       config.sentDeltaLink = null;
       config.sentItemsDeltaLink = null;
       config.outboundDeltaLink = null;
-      await db.integration.update({ where: { id: integration.id }, data: { configJson: JSON.stringify(config) } });
+      await db.integration.update({ where: { id: integration!.id }, data: { configJson: JSON.stringify(config) } });
     });
 
     const before = await runWithTenant({ organizationId, source: "test" }, () => db.supplierQuote.count({ where: { enquiryItemId: itemId } }));
@@ -186,11 +183,11 @@ describe("outlook sent items sync", () => {
     // an older RFQ alongside a new one; only the new one may be captured.
     await runWithTenant({ organizationId, source: "test" }, async () => {
       const integration = await db.integration.findFirst({ where: { organizationId, key: "MICROSOFT365" } });
-      const config = JSON.parse(integration.configJson);
+      const config = JSON.parse(integration!.configJson!);
       config.sentDeltaLink = "https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$skiptoken=existing";
       config.sentItemsDeltaLink = "https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$skiptoken=existing";
       config.outboundDeltaLink = "https://graph.microsoft.com/v1.0/me/mailFolders/sentitems/messages/delta?$skiptoken=existing";
-      await db.integration.update({ where: { id: integration.id }, data: { configJson: JSON.stringify(config) } });
+      await db.integration.update({ where: { id: integration!.id }, data: { configJson: JSON.stringify(config) } });
     });
 
     // Start from a clean quote set so this RFQ can create its own draft.
@@ -232,7 +229,7 @@ describe("outlook sent items sync", () => {
     );
 
     mockFetchFor([oldMessage, newMessage]);
-    const { result } = await runSync();
+    await runSync();
 
 
     const oldAfter = await runWithTenant({ organizationId, source: "test" }, () =>
@@ -244,7 +241,7 @@ describe("outlook sent items sync", () => {
       db.procurementEmailMessage.findFirst({ where: { organizationId, externalMessageId: `<${newExternalId}@mfbmt.local>` } }),
     );
     expect(newLinked).not.toBeNull();
-    expect(newLinked.status).toBe("LINKED");
+    expect(newLinked!.status).toBe("LINKED");
 
     const afterDrafts = await runWithTenant({ organizationId, source: "test" }, () =>
       db.supplierQuote.count({ where: { enquiryItemId: itemId, status: { not: "SENT" } } }),

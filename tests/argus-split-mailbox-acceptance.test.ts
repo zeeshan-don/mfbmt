@@ -10,11 +10,10 @@ import { processJob as _processJob } from "../src/lib/workflow/process";
 import { drainScheduledWork, newScheduledInvocationId } from "../src/lib/workflow/scheduled";
 import { ensureRecurringJobs } from "../src/lib/workflow/recurring";
 import { syncEmailIntake } from "../src/lib/email/sync";
-import { sendEmail } from "../src/lib/email/send";
 import { ingestCustomerCounterofferReply as _ingestCustomerCounterofferReply } from "../src/lib/orders/customerCounteroffer";
 import { saveIntegration } from "../src/lib/integrations/store";
 import { saveMailboxConnection } from "../src/lib/email/mailboxes";
-import { getRecordedTransportMessages, resetRecordedTransportMessages, deliverThroughTransport } from "../src/lib/unattended/transport";
+import { resetRecordedTransportMessages } from "../src/lib/unattended/transport";
 import { ingestSupplierReply as _ingestSupplierReply } from "../src/lib/workflow/supplierReply";
 import { recordCustomerAcceptanceReview as _recordCustomerAcceptanceReview } from "../src/lib/orders/customerAcceptance";
 import * as fixtures from "./fixtures/argus-unattended";
@@ -24,8 +23,8 @@ vi.mock("../src/lib/ai/customerPo", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/lib/ai/customerPo")>();
   return {
     ...actual,
-    extractCustomerPurchaseOrder: vi.fn(async (input: any) => {
-      const fn = (global as any).__extractCustomerPo;
+    extractCustomerPurchaseOrder: vi.fn(async (input: Parameters<typeof actual.extractCustomerPurchaseOrder>[0]) => {
+      const fn = (global as typeof globalThis & { __extractCustomerPo?: typeof actual.extractCustomerPurchaseOrder }).__extractCustomerPo;
       if (fn) return fn(input);
       return { status: "NOT_CONFIGURED", error: "no mock" };
     }),
@@ -37,14 +36,6 @@ vi.mock("../src/lib/email/send", () => ({
   activeEmailProvider: vi.fn().mockResolvedValue("microsoft365"),
   sendEmail: vi.fn().mockResolvedValue({ ok: true }),
 }));
-
-// Mutable mailbox state
-let graphBatches: Array<Array<Record<string, unknown>>> = [];
-let graphBatchIndex = 0;
-// Consumed batch counter (separate from enqueue index)
-let graphConsumed = 0;
-let graphAttachmentMap: Map<string, Array<{ name: string; contentBytes: string; contentType: string; size: number; "@odata.type": string }>> = new Map();
-const graphProfileEmail = "mailbox@argus.example";
 
 function makeGraphMessage(opts: {
   id: string;
@@ -92,10 +83,6 @@ function roleFromRequest(init?: RequestInit): MailboxKey | null {
 }
 
 function setupGraphMock() {
-  graphBatchIndex = 0;
-  graphConsumed = 0;
-  graphBatches = [];
-  graphAttachmentMap = new Map();
   mailboxQueues.SALES = [];
   mailboxQueues.PROCUREMENT = [];
   mailboxAttachments.SALES = new Map();
@@ -155,7 +142,7 @@ async function drainAll(maxJobs = 1000, nowFn?: () => number) {
     invocationId: newScheduledInvocationId(),
     maxJobs,
     now: resolvedNow,
-    scope: getTenantId() ? { organizationId: getTenantId()!, types: [JOB_TYPES.SYNC_EMAIL, JOB_TYPES.INGEST_MESSAGE, JOB_TYPES.EXTRACT_ENQUIRY, JOB_TYPES.CHECK_INVENTORY, JOB_TYPES.CHECK_INVENTORY_BATCH, JOB_TYPES.SOURCING_ENQUIRY, JOB_TYPES.SOURCING_TICK, JOB_TYPES.PROCESS_COUNTEROFFER] as any } : undefined,
+    scope: getTenantId() ? { organizationId: getTenantId()!, types: [JOB_TYPES.SYNC_EMAIL, JOB_TYPES.INGEST_MESSAGE, JOB_TYPES.EXTRACT_ENQUIRY, JOB_TYPES.CHECK_INVENTORY, JOB_TYPES.CHECK_INVENTORY_BATCH, JOB_TYPES.SOURCING_ENQUIRY, JOB_TYPES.SOURCING_TICK, JOB_TYPES.PROCESS_COUNTEROFFER] } : undefined,
     recurring: async () => {},
   });
   return stats;
@@ -179,9 +166,10 @@ async function pollMailboxProduction() {
   return result;
 }
 
+type MailboxFixtureState = { orgId: string; ownerId: string; customerId: string; suppliers: Record<string, { id: string }> };
+
 describe("Argus split mailbox acceptance", () => {
   let runId: string;
-  let orgId: string;
   let enquiryId: string | null = null;
   let ownerEmail: string;
   let ownerPassword: string;
@@ -203,7 +191,6 @@ describe("Argus split mailbox acceptance", () => {
     const org = await rawDb.organization.create({
       data: { slug: `argus-mb-${runId}`, name: `Argus Mailbox ${runId}`, country: "AE", timezone: "Asia/Dubai", defaultCurrency: "AED", quotationPrefix: "QT", status: "ACTIVE", taxEnabled: false, minMarginPct: 0 },
     });
-    orgId = org.id;
 
     await runWithTenant({ organizationId: org.id, source: "test" }, async () => {
       setSourcingClock(fixtures.FIXTURE_NOW);
@@ -272,7 +259,7 @@ describe("Argus split mailbox acceptance", () => {
       await db.supplierProduct.create({ data: { supplierId: dnc.id, title: fixtures.fixtureLineDescription(1), specs: JSON.stringify({ material: "SS316", grade: "CF8M", size: fixtures.SPECS[0].size, standard: "API 600" }), currency: "AED", lastSeenAt: fixtures.FIXTURE_NOW } });
 
       // Store org/customer/supplier info for later
-      (global as any).__argusMb = { orgId: org.id, ownerId: owner.id, customerId: customer.id, suppliers };
+      (global as typeof globalThis & { __argusMb: MailboxFixtureState }).__argusMb = { orgId: org.id, ownerId: owner.id, customerId: customer.id, suppliers };
     });
 
     setupGraphMock();
@@ -292,7 +279,7 @@ describe("Argus split mailbox acceptance", () => {
   });
 
   it("polls the actual adapter and holds unprovisioned new mail without legacy fallback", async () => {
-    const g = (global as any).__argusMb;
+    const g = (global as typeof globalThis & { __argusMb: MailboxFixtureState }).__argusMb;
     await runWithTenant({ organizationId: g.orgId, source: "test" }, async () => {
       setSourcingClock(fixtures.FIXTURE_NOW);
       const workbook = await fixtures.makeArgusWorkbook();
@@ -358,7 +345,7 @@ describe("Argus split mailbox acceptance", () => {
 
   // Helper to feed a supplier reply through mailbox
   async function feedSupplierReply(label: string, key: "A" | "B" | "C", body: string) {
-    const g = (global as any).__argusMb;
+    const g = (global as typeof globalThis & { __argusMb: MailboxFixtureState }).__argusMb;
     await runWithTenant({ organizationId: g.orgId, source: "test" }, async () => {
       setSourcingClock(fixtures.FIXTURE_NOW);
       // Get the thread token
