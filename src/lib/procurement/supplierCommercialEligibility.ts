@@ -22,3 +22,12 @@ export async function currentSupplierCommercialPreview(tx:Tx,org:string,enquiryI
  if(!p?.feasible||s.coverage.complete!==true||typeof s.standardTotal!=="number"||!Number.isFinite(s.standardTotal)||s.standardTotal<0)return null;
  return {inputHash:s.inputHash,plan:plan?.status==="CANDIDATE"&&plan.inputHash===s.inputHash?{id:plan.id,hash:plan.inputHash}:null};
 }
+
+/** Reproject only the already independently validated current candidate and
+ * its same-event durable cost receipt. A fresh planner slice has no transient
+ * tool history; these opaque scoped IDs are evidence, not new permission. */
+export function currentSupplierDraftPlanPacket(input:{eventId:string;sourceVersion:string;receiptPlan:unknown;currentPlan:{id:string;hash:string}|null|undefined;hasCurrentOffers:boolean;boundQuote?:string}){
+ const plan=input.currentPlan;
+ if(!input.hasCurrentOffers||input.boundQuote||!plan||JSON.stringify(input.receiptPlan)!==JSON.stringify(plan))return null;
+ return {eventId:input.eventId,sourceVersion:input.sourceVersion,planId:plan.id,inputHash:plan.hash};
+}
