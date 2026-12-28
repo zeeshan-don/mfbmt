@@ -169,7 +169,9 @@ async function authorized(tx:Tx,org:string,j:Job){
   // workbook row and attributes before allowing an enriched wording; no fuzzy
   // alias or model-proposed rewrite receives firm authority.
   const snap=frozen.rfqLineSnapshot?.filter(x=>x.enquiryItemId===found.id),bindings=frozen.ordinaryBuyerBindings?.filter(b=>b.lineId===found.id),source=/^responses:([^:]+):d:/.exec(found.sourceKey??"");
-  if(d.ordinary&&snap?.length===1&&bindings?.length===1&&source&&snap[0].description!==description&&snap[0].lineNo===r.lineNo&&snap[0].toSource===r.requestedQty&&snap[0].supplierIds.includes(thread.supplierId)&&procurementUnit(snap[0].unit)===procurementUnit(r.unit)){
+  const clarification=await(await import("./nativeBuyerClarificationReply")).readVerifiedBuyerClarificationDetails(tx,org,j.enquiryId,found.id);if(clarification===null)return null;
+  if(clarification.length){const wording=found.description+" ("+clarification.map(f=>f.label+": "+f.value).join("; ")+")";if(snap?.length!==1||bindings?.length!==1||snap[0].description!==wording||snap[0].lineNo!==r.lineNo||snap[0].toSource!==r.requestedQty||!snap[0].supplierIds.includes(thread.supplierId)||procurementUnit(snap[0].unit)!==procurementUnit(r.unit))return null;description=wording;}
+  else if(d.ordinary&&snap?.length===1&&bindings?.length===1&&source&&snap[0].description!==description&&snap[0].lineNo===r.lineNo&&snap[0].toSource===r.requestedQty&&snap[0].supplierIds.includes(thread.supplierId)&&procurementUnit(snap[0].unit)===procurementUnit(r.unit)){
    const unit=procurementUnit(snap[0].unit);
    const proven=unit?await(await import("./ordinaryWorkbookSource")).ordinaryWorkbookBuyerLine(tx,org,j.enquiryId,source[1],bindings[0].sourceVersion,found.id,snap[0].quantity,unit):null;
    if(proven?.rfqDescription===snap[0].description)description=proven.rfqDescription;

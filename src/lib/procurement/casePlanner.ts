@@ -111,7 +111,7 @@ export async function driveProcurementCase(scope:Scope,ports:CasePorts,limit=6,d
   if(frame.facts.rfqDispatchPending===true){await ports.close(scope,claim,"RFQ_DISPATCH_PENDING");return "RFQ_DISPATCH_PENDING"}
   if(!frame.operations.length&&typeof frame.facts.preliminaryIdleCode==="string"){
    const code=frame.facts.preliminaryIdleCode;
-   const wait=code==="WAITING"?frame.waits?.find(d=>d.wakeOn==="SUPPLIER_REPLY_RECEIVED"):undefined;
+   const wait=code==="WAITING"?frame.waits?.find(d=>d.wakeOn==="SUPPLIER_REPLY_RECEIVED"||d.wakeOn==="BUYER_CLARIFICATION_RECEIVED"):undefined;
    if(wait){try{await ports.close(scope,claim,"WAITING",wait);return "WAITING"}catch(e){if(!(e instanceof CasePreflightHold))throw e;await ports.close(scope,claim,e.code);return e.code}}
    if(["PRELIMINARY_DISPATCH_PENDING","PRELIMINARY_SOURCE_RESEARCH_COMPLETE","PRELIMINARY_DELIVERY_HELD","SUPPLIER_RESPONSE_EXPIRED"].includes(code)){await ports.close(scope,claim,code);return code}
   }

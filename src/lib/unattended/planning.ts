@@ -456,8 +456,11 @@ export async function buildPlanPayload(enquiryId: string, client: Prisma.Transac
     const toSource = sourceIntent?sourceIntent.quantity:Math.max(0, Number(exactGasket?item.quantity:result.toSource ?? item.quantity ?? 0));
     const fromStock = sourceIntent||exactGasket ? 0 : Math.max(0, Number(result.stockQty ?? item.quantityFromStock ?? 0));
     const provisional = provisionalFastenerQuoteFields(item.fastenerSpecJson, isOwnerApprovalWorkflow(policy));
+    const clarified=await (await import("../procurement/nativeBuyerClarificationReply")).readVerifiedBuyerClarificationDetails(client,enquiry.organizationId,enquiry.id,item.id);
+    if(clarified===null){uncovered.push({enquiryItemId:item.id,lineNo:item.lineNo,description:item.description,reason:"Buyer clarification source needs revalidation."});continue;}
+    const wording=clarified.length?item.description+" ("+clarified.map(f=>f.label+": "+f.value).join("; ")+")":rfqLineDescription(item);
     lines.push({
-      enquiryItemId: item.id, lineNo: item.lineNo, description: rfqLineDescription(item),
+      enquiryItemId: item.id, lineNo: item.lineNo, description: wording,
       manufacturer: lineManufacturer(item),
       quantity: item.quantity ?? toSource + fromStock, unit: item.unit ?? "pcs", toSource, fromStock,
       supplierIds: chosen.map((candidate) => candidate.supplierId),

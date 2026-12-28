@@ -123,13 +123,14 @@ async function ordinaryNativeAuthority(tx:FirmClient,a:{org:string;enquiryId:str
  if(sv!==a.expectedSourceVersion||e.engine!=="RESPONSES"||e.sourceId!==m.id||e.sourceVersion!==sv||e.descriptionEvidence!==i.description)return null;
  const workbook=m.attachments.length===1?await (await import("./ordinaryWorkbookSource")).ordinaryWorkbookBuyerLine(tx,org,enquiryId,m.id,sv,itemId,frozen.quantity,unit):null;
  if(m.attachments.length&&(!workbook||workbook.rfqDescription!==a.wording))return null;
+ const clarified=await(await import("./nativeBuyerClarificationReply")).readVerifiedBuyerClarificationDetails(tx,org,enquiryId,itemId);if(clarified===null)return null;const effectiveWording=clarified.length?i.description+" ("+clarified.map(f=>f.label+": "+f.value).join("; ")+")":i.description;
  if(!workbook){
- if(i.description!==a.wording||e.level!=="CURRENT_LINE_LITERAL"||!raw||raw!==i.rawText||i.sourceKey!=="responses:"+m.id+":"+ln||i.sourceRef!=="message:"+m.id+"#L"+ln||typeof e.quantityText!=="string"||!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(e.quantityText)||Number(e.quantityText.replace(/,/g,""))!==i.quantity||procurementUnit(e.unitText??"")!==unit)return null;
+ if(effectiveWording!==a.wording||e.level!=="CURRENT_LINE_LITERAL"||!raw||raw!==i.rawText||i.sourceKey!=="responses:"+m.id+":"+ln||i.sourceRef!=="message:"+m.id+"#L"+ln||typeof e.quantityText!=="string"||!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(e.quantityText)||Number(e.quantityText.replace(/,/g,""))!==i.quantity||procurementUnit(e.unitText??"")!==unit)return null;
  // Recheck the independent current physical buyer line, not a model's stored label.
  const esc=(v:string)=>v.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
  const normal=(v:string)=>v.trim().replace(/\s+/g," ");
  const wording=esc(normal(i.description)),amount=esc(e.quantityText)+"\\s*"+esc(e.unitText!);
- const prefix="(?:\\d{1,4}[.)]\\s*(?=[^0-9])|-\\s+)?",sep="(?:\\s*[-:|;\\u2013\\u2014]\\s*|\\s+)";
+ const prefix="(?:\\d{1,4}[.)](?:\\s+(?=\\S)|(?=[\\p{L}]))|-\\s+)?",sep="(?:\\s*[-:|;\\u2013\\u2014]\\s*|\\s+)";
  if(!new RegExp("^"+prefix+"(?:"+wording+sep+amount+"|"+amount+sep+wording+")[.;]?$","u").test(normal(raw)))return null;
  }
  const checked=Date.parse(cov?.checkedAt??"");
@@ -156,7 +157,7 @@ async function ordinaryNativeAuthority(tx:FirmClient,a:{org:string;enquiryId:str
  if(relations.length!==1||!rel||rel.id!==prebound[0].id||rel.isDemo||rel.productId!==p.id||rel.sku!==sellerSku||!age(rel.lastSeenAt))return null;
  }else if(a.expectedSellerSku!==undefined&&a.expectedSellerSku!==null)return null;
  // Existing downstream catalogueDigest binding revalidates this authority at every approval.
- const digest=(a.caseSeller?"ordinary-case-seller-v1:":firstDemand?"ordinary-source-first-v1:":workbook?"ordinary-workbook-v1:":"ordinary-native-v1:")+bodySha(JSON.stringify([org,enquiryId,itemId,a.buyer,a.customerContactId,m.fromAddress,m.receivedAt.toISOString(),a.terms,sv,workbook??raw,ln,i.description,i.quantity,unit,checked,p,rel,a.caseSeller??pin,a.caseSeller?null:a.verifiedAt?.toISOString(),sentAt.toISOString(),[frozen.enquiryItemId,frozen.lineNo,frozen.description,frozen.quantity,frozen.unit,frozen.fromStock,frozen.toSource,[...frozen.supplierIds].sort()],...(firstDemand?[firstDemand]:[])]));
+ const digest=(a.caseSeller?"ordinary-case-seller-v1:":firstDemand?"ordinary-source-first-v1:":workbook?"ordinary-workbook-v1:":"ordinary-native-v1:")+bodySha(JSON.stringify([org,enquiryId,itemId,a.buyer,a.customerContactId,m.fromAddress,m.receivedAt.toISOString(),a.terms,sv,workbook??raw,ln,i.description,...(clarified.length?[clarified]:[]),i.quantity,unit,checked,p,rel,a.caseSeller??pin,a.caseSeller?null:a.verifiedAt?.toISOString(),sentAt.toISOString(),[frozen.enquiryItemId,frozen.lineNo,frozen.description,frozen.quantity,frozen.unit,frozen.fromStock,frozen.toSource,[...frozen.supplierIds].sort()],...(firstDemand?[firstDemand]:[])]));
  return {productId:p?.id??null,digest,sellerSku,sourceVersion:sv,sourceFirst:!!firstDemand};
 }
 // Capture positive authority only during the native RFQ freeze transaction. Existing
@@ -207,6 +208,7 @@ export async function verifiedPartnerOffer(tx:FirmClient,k:Keys,quoteId?:string)
   if(!w.domain)return null;ordinaryDomain=w.domain;quote=q.data;
  }else quote=verifyCompanyEvidence(evidence.value,"SUPPLIER_QUOTE",org,seller,ev.receivedAt);
  if(!quote||quote.bodySha256!==bodySha(ev.body)||quote.sellerAddress.toLowerCase()!==seller||!policy.permittedSupplierPaymentTerms?.includes(quote.paymentTerms))return null;
+ const original=await(await import("./responsesAgent")).caseRequestSource(tx,org,{enquiryId,jobId:"",workerId:"",attempt:0});if(!original.data)return null;
  const [box,thread,source,request,enq,item,buyerMail]=await Promise.all([
   tx.mailboxConnection.findFirst({where:{id:d.connectionId,organizationId:org,status:"CONNECTED",role:"PROCUREMENT",provider:d.provider,address:{equals:policy.procurementMailbox,mode:"insensitive"}}}),
   tx.supplierThread.findFirst({where:{id:threadId,organizationId:org,enquiryId,supplierEmail:{equals:seller,mode:"insensitive"}}}),
@@ -214,7 +216,7 @@ export async function verifiedPartnerOffer(tx:FirmClient,k:Keys,quoteId?:string)
   tx.sourcingMessage.findFirst({where:{id:d.requestId,organizationId:org,enquiryId,threadId,kind:{in:["RFQ_INITIAL","RFQ_AMENDMENT"]},status:"SENT",sentAt:{lt:ev.receivedAt},recipient:{equals:seller,mode:"insensitive"},mailboxRole:"PROCUREMENT",senderAddress:{equals:policy.procurementMailbox,mode:"insensitive"}}}),
   tx.enquiry.findFirst({where:{id:enquiryId,organizationId:org,archivedAt:null},select:{publicRef:true,customerEmail:true,contactId:true,deliveryLocation:true,deliveryDate:true,currency:true,organization:{select:{defaultCurrency:true}}}}),
   tx.enquiryItem.findFirst({where:{id:itemId,enquiryId,organizationId:org,retiredAt:null},select:{id:true,lineNo:true,description:true,quantity:true,unit:true,sourceKey:true}}),
-  tx.message.findFirst({where:{enquiryId,organizationId:org,channel:"EMAIL",direction:"INBOUND"},select:{id:true,fromAddress:true}})]);
+  tx.message.findFirst({where:{id:original.data.sourceId,enquiryId,organizationId:org,channel:"EMAIL",direction:"INBOUND"},select:{id:true,fromAddress:true}})]);
  if(!box||!enq?.customerEmail||!enq.contactId||!buyerMail||!item?.sourceKey?.startsWith("responses:"+buyerMail.id+":")||!thread||!source||source.supplierId!==thread.supplierId||!request?.sentAt||!request.outboundMessageId||!request.providerMessageId||quote.rfqRef!==enq.publicRef||quote.threadRef!==thread.correlationToken||quote.iat<Math.floor(request.sentAt.valueOf()/1000))return null;
  const buyer=enq.customerEmail.trim().toLowerCase();if(parseEmailAddress(buyerMail.fromAddress)?.toLowerCase()!==buyer)return null;
  if(!await tx.contact.findFirst({where:{id:enq.contactId,organizationId:org,kind:"CUSTOMER",email:buyer}})&&(!d.ordinary||(await (await import("./nativeBuyerRecipient")).readCurrentNativeBuyerRecipient(tx,org,enquiryId,buyerMail.id))!==buyer))return null;
@@ -228,7 +230,9 @@ export async function verifiedPartnerOffer(tx:FirmClient,k:Keys,quoteId?:string)
  const match=frozen?.filter(x=>x.enquiryItemId===item.id);
  if(!unit||match?.length!==1||!match[0].supplierIds?.includes(supplier.id)||match[0].lineNo!==item.lineNo||match[0].quantity!==item.quantity||procurementUnit(match[0].unit)!==unit)return null;
  let fullWording=item.description;
- if(match[0].description!==item.description){
+ const clarifiedWording=await(await import("./nativeBuyerClarificationReply")).readVerifiedBuyerClarificationDetails(tx,org,enquiryId,itemId);if(clarifiedWording===null)return null;const buyerWording=clarifiedWording.length?item.description+" ("+clarifiedWording.map(f=>f.label+": "+f.value).join("; ")+")":item.description;
+ if(clarifiedWording.length){if(match[0].description!==buyerWording)return null;fullWording=buyerWording;}
+ else if(match[0].description!==item.description){
   if(!d.ordinary||signed.kind!=="ABSENT"||!item.sourceKey?.startsWith("responses:"+buyerMail.id+":d:"))return null;
   const binding=parseJson<{ordinaryBuyerBindings?:OrdinaryBuyerBinding[]}>(request.decisionJson,{}).ordinaryBuyerBindings?.filter(b=>b.lineId===itemId);
   if(binding?.length!==1)return null;

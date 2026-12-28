@@ -229,10 +229,11 @@ export async function createQuotationDraft(input: {
       if(procureQuantity>0){if(procureTotal==null||procureTotal<=0||!offer||stockQuantity>0&&!blended)return {ok:false,error:"Mixed quotation requires independently costed supplier shortage."};mixedPurchaseCosts.push(new Prisma.Decimal(String(procureTotal)));}
     }
 
+    const clarified=await(await import("../procurement/nativeBuyerClarificationReply")).readVerifiedBuyerClarificationDetails(client,enquiry.organizationId,enquiry.id,item.id);if(clarified===null)return {ok:false,error:"Buyer clarification evidence changed; no quotation was prepared."};
     lineDrafts.push({
       enquiryItemId: item.id,
       description: item.description,
-      specs: buildSpecSummary({
+      specs: [buildSpecSummary({
         description: item.description,
         size: item.size,
         material: item.material,
@@ -241,7 +242,7 @@ export async function createQuotationDraft(input: {
         schedule: item.schedule,
         standard: item.standard,
         brand: item.brand,
-      }),
+      }),...clarified.map(f=>f.label+": "+f.value)].filter(Boolean).join("; "),
       quantity,
       unit,
       costPrice: unitCost,

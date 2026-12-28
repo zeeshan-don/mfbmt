@@ -210,6 +210,10 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  if(ready&&s.stock&&available&&triage==="DEMAND"&&!pairPending&&!src.data.readOnlyHeldReplay&&src.data.allowNonbindingRfq&&intakePhase!=="EXCEPTION"&&!s.boundStockDraft){
   const options=await(await import("./nativePreliminaryOptions")).inspectPreliminaryOptions(tx,tenant,enq);if(options){f.facts.preliminaryOptions=options;f.operations.push({eventId:src.data.sourceId,effect:"outbound",spec:{type:"function",name:"prepare_and_queue_preliminary_options",description:"Choose one or more verified supplier groups from this current preliminary catalogue snapshot. Sends one grouped nonbinding request for options and missing information per chosen supplier under explicit owner permission; never assumes shortage, orders, price or unit. Use group IDs only.",strict:true,parameters:{type:"object",properties:{snapshot:{type:"string",enum:[options.snapshot]},groupIds:{type:"array",items:{type:"string",enum:options.groups.map(g=>g.groupId)}}},required:["snapshot","groupIds"],additionalProperties:false}}});}
  }
+ if(ready&&s.stock&&available&&triage==="DEMAND"&&!pairPending&&!src.data.readOnlyHeldReplay&&intakePhase!=="EXCEPTION"&&!s.boundStockDraft){
+  const buyer=await import("./nativeBuyerClarification"),clarification=await buyer.buyerClarificationSnapshot(tx,tenant,enq,src.data.sourceId,src.version);
+  if(clarification){f.facts.buyerClarification={snapshot:clarification.snapshot,lines:clarification.lines};f.operations.push({eventId:src.data.sourceId,effect:"outbound",spec:buyer.buyerClarificationTool(clarification) as ToolSpec});}
+ }
  const preliminaryReplies=ready&&available&&triage==="DEMAND"&&!pairPending&&!src.data.readOnlyHeldReplay?await tx.sourcingEvent.findMany({where:{organizationId:tenant,enquiryId:enq,type:"NATIVE_PRELIMINARY_REPLY_SOURCE"},select:{id:true,payloadJson:true},orderBy:{createdAt:"asc"},take:33}):[];
  const currentPreliminary=[];
  for(const e of preliminaryReplies.filter(e=>parseJson<{sourceVersion?:string}>(e.payloadJson,{}).sourceVersion===src.version&&!m.history.some(h=>h.version===src.version&&h.action==="read_preliminary_supplier_reply"&&h.ok&&h.refs.includes(e.id))).slice(0,20)){
@@ -269,7 +273,9 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  const reminders=ready&&available&&triage==="DEMAND"&&!pairPending&&!src.data.readOnlyHeldReplay&&src.data.allowNonbindingRfq&&f.events.some(e=>e.id===src.data!.sourceId&&e.lane==="request")?await(await import("./nativeSupplierReminder")).nativeReminderCandidates(tx,tenant,enq,src.data.sourceId,src.version):[];
  const dueReminders=reminders.filter(r=>Date.parse(r.dueAt)<=Date.now());
  if(dueReminders.length){f.operations.push({eventId:src.data.sourceId,effect:"outbound",spec:{type:"function",name:"send_supplier_followup",description:"Send the single authorized nonbinding reminder for an exact initially sent RFQ whose supplier has not replied and whose owner-confirmed reminder delay is due. Choose one request ID only. The server revalidates current source, thread, recipient, consent, quota and duplicate suppression; never send an order or contact a new supplier.",strict:true,parameters:{type:"object",properties:{requestId:{type:"string",enum:dueReminders.map(r=>r.requestId)}},required:["requestId"],additionalProperties:false}}});f.facts.dueSupplierReminders=dueReminders.map(r=>({requestId:r.requestId,dueAt:r.dueAt}));}
- f.waits=await caseWaitProofs(tx,tenant,enq,src.version,s.probe,reminders);
+ const expiredSupplierRequestIds:string[]=[];f.waits=await caseWaitProofs(tx,tenant,enq,src.version,s.probe,reminders,expiredSupplierRequestIds);if(expiredSupplierRequestIds.length)f.facts.expiredSupplierWaitRequests=expiredSupplierRequestIds;
+ const buyerWait=ready&&available&&triage==="DEMAND"?await(await import("./nativeBuyerClarification")).buyerClarificationWaitState(tx,tenant,enq,src.version):null;
+ if(buyerWait){f.facts.buyerClarificationWaiting={status:buyerWait.status,unresolved:buyerWait.unresolved};if(buyerWait.dependency)f.waits.push(buyerWait.dependency);}
  // A committed exact nonbinding options operation has independent dispatch/review.
  // Once all its source lines have a durable selected group, do not spend planner
  // turns revisiting the unchanged workbook merely because transport or reply is pending.
@@ -282,10 +288,11 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
     const d=parseJson<{responsesOutreachGrant?:string;preliminaryOptions?:boolean;groupId?:string;commercialUse?:boolean}>(q.decisionJson,{});
     return d.responsesOutreachGrant===grant.id&&d.preliminaryOptions===true&&d.commercialUse===false&&d.groupId===g.groupId&&q.recipient===g.address&&q.subject===g.subject&&q.body===g.body&&m.history.some(h=>h.event===src.data!.sourceId&&h.version===src.version&&h.action==="prepare_and_queue_preliminary_options"&&h.ok&&h.refs.includes(q.id));
    }).length===1);
-   if(valid&&queued.length===grant.groups.length&&!(f.facts.preliminaryOptions)){
-    const wait=f.waits.find(d=>d.wakeOn==="SUPPLIER_REPLY_RECEIVED"),pending=queued.some(q=>["QUEUED","FAILED_SAFE","SENDING"].includes(q.status));
+   if(valid&&queued.length===grant.groups.length&&!(f.facts.preliminaryOptions)&&!f.operations.some(o=>o.spec.name==="send_buyer_clarification")){
+    const wait=f.waits.find(d=>d.wakeOn==="SUPPLIER_REPLY_RECEIVED"||d.wakeOn==="BUYER_CLARIFICATION_RECEIVED"),pending=queued.some(q=>["QUEUED","FAILED_SAFE","SENDING"].includes(q.status));
     f.operations=[];f.events=f.events.filter(e=>e.lane==="request");f.facts.preliminaryIdleCode=pending?"PRELIMINARY_DISPATCH_PENDING":wait?"WAITING":queued.every(q=>q.status==="SENT"||q.status==="SIMULATED")?"PRELIMINARY_SOURCE_RESEARCH_COMPLETE":"PRELIMINARY_DELIVERY_HELD";
-    if(wait&&!pending)f.waits=[wait];
+    if(wait&&!pending)f.waits=f.waits.filter(w=>w.wakeOn==="SUPPLIER_REPLY_RECEIVED"||w.wakeOn==="BUYER_CLARIFICATION_RECEIVED");
+    if(!wait&&!pending&&expiredSupplierRequestIds.length)f.facts.preliminaryIdleCode="SUPPLIER_RESPONSE_EXPIRED";
    }
   }
  }
@@ -322,9 +329,13 @@ export async function executeNativeCaseAction(j:CaseJob,p:Pick,cfg:AgentWireConf
   const sent=id?await service.dispatchNativeSupplierClarification(j.enquiryId,id):false,code=sent?"NONBINDING_SUPPLIER_CLARIFICATION_RECORDED":id?"CLARIFICATION_DELIVERY_NOT_CONFIRMED":"DURABLE_OUTREACH_CLARIFICATION_NOT_AUTHORIZED";
   return {ref:p.intent,outcome:{ok:sent,code,output:JSON.stringify({ok:sent,code,recordIds:id?[id]:[]}),refs:id?[id]:[]}};
  }
- if(p.event.lane==="request"&&["inspect_original_attachment","record_case_disposition","record_attachment_disposition","schedule_warehouse_recheck","inspect_supplier_shortlist","choose_supplier_shortlist","prepare_and_queue_preliminary_options","send_supplier_followup","read_preliminary_supplier_reply"].includes(p.operation.spec.name)){
+ if(p.event.lane==="request"&&["inspect_original_attachment","record_case_disposition","record_attachment_disposition","schedule_warehouse_recheck","inspect_supplier_shortlist","choose_supplier_shortlist","prepare_and_queue_preliminary_options","send_supplier_followup","read_preliminary_supplier_reply","send_buyer_clarification"].includes(p.operation.spec.name)){
   const org=await requireTenantId();
   const checked=async(tx:Tx)=>{await lockCommercialEnquiry(tx,j.enquiryId);const lease=await tx.backgroundJob.count({where:{organizationId:org,id:j.jobId,lockedBy:j.workerId,attempts:j.attempt,status:"PROCESSING",leaseExpiresAt:{gt:new Date()}}});if(lease!==1)throw Error("CASE_JOB_LEASE_LOST");if(authorize)await authorize(tx);const original=await caseRequestSource(tx,org,j);if(!original.data||original.data.sourceId!==p.event.id||original.version!==p.event.version)throw Error("CASE_SOURCE_CHANGED");return original.data;};
+  if(p.operation.spec.name==="send_buyer_clarification"){
+   const service=await import("./nativeBuyerClarification"),x=await db.$transaction(async tx=>{const src=await checked(tx);return service.queueBuyerClarification(tx,org,j,src.sourceId,src.sourceVersion,p.args);},{timeout:45000});
+   const sent=x.ok?await service.dispatchBuyerClarification(org,j.enquiryId,x.recordIds[0]):x;return {ref:p.intent,outcome:{ok:sent.ok,code:sent.code,output:JSON.stringify(sent),refs:x.recordIds}};
+  }
   if(p.operation.spec.name==="send_supplier_followup"){
    const reminders=await import("./nativeSupplierReminder"),id=await db.$transaction(async tx=>reminders.queueNativeSupplierReminder(tx,org,j,await checked(tx),p.args.requestId),{timeout:45000});
    if(!id){const x={ok:false,code:"DURABLE_OUTREACH_REMINDER_SCOPE_CHANGED"};return {ref:p.intent,outcome:{...x,output:JSON.stringify(x),refs:[]}};}
