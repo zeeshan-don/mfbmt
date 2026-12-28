@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { execFileSync } from "node:child_process";
 import { PrismaClient } from "@prisma/client";
 import { requireE2eDatabaseUrl } from "./e2e-database";
 
@@ -22,10 +23,11 @@ test.describe("Argus approvals experience", () => {
     const db = new PrismaClient({ datasources: { db: { url: requireE2eDatabaseUrl() } } });
     let approvalId = "";
     let excludedId = "";
+    let exactPdfHash = "";
     try {
       const quotation = await db.customerQuotation.findFirst({
         where: { organizationId: fixture.orgId },
-        include: { items: true },
+        include: { items: { orderBy: { id: "asc" } } },
         orderBy: { createdAt: "desc" },
       });
       if (!quotation) throw new Error("Fixture quotation not found.");
@@ -60,6 +62,12 @@ test.describe("Argus approvals experience", () => {
           leadTimeDays: item.leadTimeDays,
         })),
       };
+      // This is a genuinely version-bound preview of an old sample quotation,
+      // not a native procurement decision. The missing active-case proof still
+      // prohibits release, independently of this exact document hash.
+      const proof = JSON.parse(execFileSync(process.execPath, ["node_modules/tsx/dist/cli.mjs", "tests/e2e/fixture-bound-preview.ts", quotation.id], { encoding: "utf8", env: { ...process.env, NODE_OPTIONS: (process.env.NODE_OPTIONS ?? "") + " --conditions=react-server" } })) as { pdfHash: string; contentHash: string };
+      exactPdfHash = proof.pdfHash;
+      const exactContentHash = proof.contentHash;
       const created = await db.approval.create({
         data: {
           organizationId: fixture.orgId,
@@ -70,7 +78,8 @@ test.describe("Argus approvals experience", () => {
           category: "CUSTOMER_QUOTATION",
           status: "PENDING",
           requestedBy: "SYSTEM",
-          contentHash: "e2e-bound-hash",
+          contentHash: exactContentHash,
+          boundMailboxRole: "SALES",
           boundRecipient: quotation.customerEmail,
           boundSender: "sales@argus.example",
           documentVersion: `v${quotation.version}`,
@@ -89,6 +98,8 @@ test.describe("Argus approvals experience", () => {
           status: "PENDING",
           requestedBy: "SYSTEM",
           contentHash: "e2e-excluded-hash",
+          documentVersion: `v${quotation.version}`,
+          boundMailboxRole: "SALES",
           boundRecipient: quotation.customerEmail,
           boundSender: "sales@argus.example",
           payloadJson: JSON.stringify({ ...payload, quoteNumber: `${quotation.quoteNumber}-B`, warnings: ["2 line(s) have no price."] }),
@@ -148,7 +159,14 @@ test.describe("Argus approvals experience", () => {
     const preview = await page.context().request.get(`/api/approvals/${approvalId}/preview`);
     expect(preview.status()).toBe(200);
     expect(preview.headers()["content-type"]).toContain("application/pdf");
-    expect(Buffer.from(await preview.body()).subarray(0, 4).toString()).toBe("%PDF");
+    const body = Buffer.from(await preview.body());
+    expect(body.subarray(0, 4).toString()).toBe("%PDF");
+    const { createHash } = await import("node:crypto");
+    expect(createHash("sha256").update(body).digest("hex")).toBe(exactPdfHash.toLowerCase());
+    for (const suffix of ["", "?format=email"]) {
+      const stalePreview = await page.context().request.get(`/api/approvals/${excludedId}/preview${suffix}`);
+      expect(stalePreview.status()).toBe(409);
+    }
     const emailPreview = await page.context().request.get(`/api/approvals/${approvalId}/preview?format=email`);
     expect(emailPreview.status()).toBe(200);
     expect(await emailPreview.text()).toContain("To:");
