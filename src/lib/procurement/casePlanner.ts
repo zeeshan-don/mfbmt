@@ -12,7 +12,7 @@ export type CaseFrame={waits?:WaitProof[];eventContinuation?:{key:string;maxCall
 };
 export type WireItem=Record<string,unknown>;
 export type ModelChoice={name:string;arguments:string;call_id:string;id?:string};
-export type Reply={returnedModel?:string|null;issue:string|null;calls:readonly ModelChoice[];items:WireItem[];id:string;usage:{input_tokens:number;output_tokens:number}|null};
+export type Reply={incompleteReason?:string|null;returnedModel?:string|null;issue:string|null;calls:readonly ModelChoice[];items:WireItem[];id:string;usage:{input_tokens:number;output_tokens:number}|null};
 export type Pick={event:Ref;operation:CaseFrame["operations"][number];args:Record<string,unknown>;intent:string;call:ModelChoice};
 export type Outcome={ok:boolean;code:string;output:string|WireItem[];refs:string[]};
 export type Receipt={ref:string;outcome:Outcome};
@@ -95,7 +95,7 @@ export function bindChoice(scope:Scope,frame:CaseFrame,call:ModelChoice):Pick|nu
 /** Single case planner: an event wakes the case, but does not choose its next action.
  * Native service owns leases, versions, side effects, costs, retries and both approvals. */
 export async function driveProcurementCase(scope:Scope,ports:CasePorts,limit=6,deadline=Infinity){
- let history:WireItem[]=[],priorStamp:string|undefined,invalidWait=false;
+ let history:WireItem[]=[],priorStamp:string|undefined,invalidWait=false,outputRecovery=false;
  const turns=Math.max(1,Math.min(12,Math.floor(limit)||1));
  for(let n=0;n<turns;n++){
   // Return only at the boundary after prior turn close. Existing durable
@@ -119,7 +119,9 @@ export async function driveProcurementCase(scope:Scope,ports:CasePorts,limit=6,d
   if(!frame.operations.length){const status=frame.facts.repairResearchOnly===true?(frame.facts.repairResearchComplete===true?"REPAIR_LOCAL_RESEARCH_COMPLETE":(Array.isArray(frame.facts.repairResearchUnmatched)&&frame.facts.repairResearchUnmatched.length?"REPAIR_LOCAL_RESEARCH_HELD_UNMATCHED":"REPAIR_LOCAL_RESEARCH_HELD")):frame.facts.pausedIntakeComplete===true?"INTAKE_READ_ONLY_COMPLETE":frame.facts.triage==="NON_DEMAND"?"NON_DEMAND_ARCHIVED":frame.facts.triage==="INSUFFICIENT"||frame.facts.triage==="MIXED"?"ADDITIONAL_EVIDENCE_REQUIRED":"NO_ELIGIBLE_CASE_ACTION";await ports.close(scope,claim,status);return status;}
   let reply:Reply;try{reply=await ports.infer([...history,ctx],tools)}catch(e){if(e instanceof CasePreflightHold){await ports.close(scope,claim,e.code);return e.code}await ports.interrupt(scope,claim,"MODEL_UNCERTAIN");return "MODEL_UNCERTAIN"}
   await ports.settle(scope,claim,reply);
-  if(reply.issue==="MODEL_RESPONSE_INCOMPLETE"){await ports.close(scope,claim,"MODEL_RESPONSE_INCOMPLETE");return "MODEL_RESPONSE_INCOMPLETE"}
+  if(reply.issue==="MODEL_RESPONSE_INCOMPLETE"){
+   if(!outputRecovery&&frame.facts.allowMeteredOutputRecovery===true&&reply.incompleteReason==="max_output_tokens"&&reply.usage&&n+1<turns&&Date.now()<deadline){await ports.close(scope,claim,"MODEL_OUTPUT_RECOVERY_PENDING");outputRecovery=true;continue;}
+   await ports.close(scope,claim,"MODEL_RESPONSE_INCOMPLETE");return "MODEL_RESPONSE_INCOMPLETE"}
   if(reply.issue||reply.calls.length!==1){await ports.close(scope,claim,"NO_ACTION");return "NO_ACTION"}
   const call=reply.calls[0];
   if(call.name===waitTool.name){let args:unknown;try{args=JSON.parse(call.arguments)}catch{}const w=z.object({dependencyId:z.string(),wakeOn:z.string()}).strict().safeParse(args);
@@ -132,7 +134,8 @@ export async function driveProcurementCase(scope:Scope,ports:CasePorts,limit=6,d
   let receipt:Receipt;
   try{receipt=await ports.execute(scope,claim,frame.revision,pick)}catch(e){if(e instanceof CasePreflightHold){await ports.close(scope,claim,e.code);return e.code}await ports.interrupt(scope,claim,"TOOL_UNCERTAIN");return "TOOL_UNCERTAIN"}
   await ports.close(scope,claim,receipt.outcome.code);
-  history=[...history,ctx,...reply.items,{type:"function_call_output",call_id:call.call_id,output:receipt.outcome.output}];
+  // The next current frame supersedes old user projections; keep every successful wire call/output pair and original source evidence for revalidation.
+  history=[...history,...reply.items,{type:"function_call_output",call_id:call.call_id,output:receipt.outcome.output}];
  }
  return "TURN_LIMIT";
 }

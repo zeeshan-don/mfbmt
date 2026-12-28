@@ -10,7 +10,7 @@ it("binds authored numbered fractional and other digit-leading sizes without cha
  const products=[["M6 zinc-plated steel washer DIN 125",30],["M8 zinc-plated steel hex nut DIN 934",40],["M10 x 40 zinc-plated steel hex bolt DIN 933",25],["M12 stainless steel A4 hex nut DIN 934",12],["3/4 inch SS316 Class 150 gate valve",4],["1/2 inch SS316 threaded coupling BSP",10],["M16 x 70 stainless steel A4 hex bolt DIN 933",15]] as const;
  const body=["Please quote the following items.",...products.map(([d,q],i)=>`${i+1}. ${d} - ${q} PCS`)].join("\n");
  const conv=await db.conversation.create({data:{channel:"EMAIL",externalId:randomUUID()}}),e=await db.enquiry.create({data:{publicRef:"ENQ-"+randomUUID(),channel:"EMAIL",conversationId:conv.id,rawText:body,status:"EXTRACTING",classification:"RFQ"}});
- const sourceId="synthetic-"+randomUUID(),sourceVersion=createHash("sha256").update(body).digest("hex"),src={sourceId,sourceVersion,body};const rows=products.map(([description,q],i)=>({sourceLine:i+2,description,quantityText:String(q),unitText:"PCS"}));
+ const sourceId="synthetic-"+randomUUID(),sourceVersion=createHash("sha256").update(body).digest("hex"),src={sourceId,sourceVersion,body};const rows=products.map(([description,q],i)=>({sourceLine:i+2,description:String(description),quantityText:String(q),unitText:"PCS"}));
  const save=(list:typeof rows)=>db.$transaction(tx=>saveBodyDemand(tx,org,e.id,src,{sourceId,sourceVersion,rows:list}));
  const partial=await save(rows.filter((_,i)=>i!==4&&i!==5));expect(partial.recordIds).toHaveLength(5);
  expect((await db.$transaction(tx=>sourceWorklist(tx,org,e.id,src,null))).pendingSourceLines).toEqual([6,7]);

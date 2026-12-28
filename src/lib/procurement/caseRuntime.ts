@@ -137,6 +137,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    f=workload??scopeEventContinuation(f,m.eventContinuationCalls??{},m.activeEventContinuation);
    if(!m.claim&&m.calls+hosted.calls>=MAX_LIFETIME_CASE_CALLS&&f.operations.length){f.operations=[];f.facts.eventContinuationExhausted=true;delete f.eventContinuation;}
   }
+  f.facts.allowMeteredOutputRecovery=!m.modelOutputRecoveryUsed&&!paused;f.facts.modelOutputRecoveryPending=m.last==="MODEL_OUTPUT_RECOVERY_PENDING";
   return {f,p:p.data.agentFirst,paused,fp:hash(JSON.stringify([f.authorizationStamp,f.facts.stockRows,f.facts.warehouseRecheckPending,f.waits,f.events,f.operations.map(x=>[x.eventId,x.spec.name]),p.data,...(paused?[paused]:[]),...(f.facts.preliminaryIdleCode||f.facts.eventContinuationExhausted||f.eventContinuation?[[f.facts.preliminaryIdleCode,f.facts.eventContinuationExhausted,f.eventContinuation]]:[])]))};
  };
  // HTTP 429 proves that this specific model request was rejected. Only this
@@ -182,7 +183,8 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    const epoch=v.f.eventContinuation;
    const eventAllowed=!!epoch&&trackOnly&&m.activeEventContinuation===epoch.key&&(m.eventContinuationCalls?.[epoch.key]??0)<epoch.maxCalls;
    const workload=v.f.facts.verifiedWorkloadContinuation;
-   if(!hosted||m.calls+hosted.calls>=MAX_LIFETIME_CASE_CALLS||m.calls+hosted.calls>=v.p.maxCalls&&!eventAllowed||workload&&epoch&&m.calls+hosted.calls>=v.p.maxCalls+epoch.maxCalls||(!trackOnly&&m.charge+hosted.usd+estimated>v.p.maxUsd))return "CASE_BUDGET_WAIT";
+   const caseSpend=trackOnly?m.charge:Math.max(m.charge,(await tx.aiUsage.aggregate({where:{organizationId:tenant,enquiryId:sc.enquiry},_sum:{estimatedCostUsd:true}}))._sum.estimatedCostUsd??0);
+   if(!hosted||m.calls+hosted.calls>=MAX_LIFETIME_CASE_CALLS||m.calls+hosted.calls>=v.p.maxCalls&&!eventAllowed||workload&&epoch&&m.calls+hosted.calls>=v.p.maxCalls+epoch.maxCalls||(!trackOnly&&caseSpend+hosted.usd+estimated>v.p.maxUsd))return "CASE_BUDGET_WAIT";
    if(v.paused){
     if(cfg.purpose==="case_planner"){
      if(tools.some(t=>typeof t.name!=="string"||t.name!=="wait_for_case_event"&&(!t.name.startsWith("request_")||!pausedIntakeActions.has(t.name.slice(8)))))return false;
@@ -231,7 +233,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    m.charge+=actual-reserveUsd;
    if(m.pending&&usage&&actual<=reserveUsd&&modelMatch(cfg.model,r.returnedModel)){if(cfg.purpose==="case_planner"&&m.modelRateLimit?.jobId===j.jobId)m.modelRateLimit={failures:m.modelRateLimit.failures};m.pending.stage="SETTLED";if(cfg.purpose==="case_planner")m.pending.decision={id:r.id,returnedModel:r.returnedModel,issue:r.issue,calls:r.calls.map(({name,arguments:args,call_id,id})=>({name,arguments:args,call_id,id}))};}
    await write(tx,tenant,key,m);
-   await audit(tx,"MODEL_RESULT",{claim,requestedModel:cfg.model,returnedModel:r.returnedModel??null,providerId:r.id,environment:process.env.NODE_ENV==="test"?"TEST":"RUNTIME",inputTokens:usage?.input_tokens,outputTokens:usage?.output_tokens,tools:r.calls.map(x=>x.name),issue:r.issue});
+   await audit(tx,"MODEL_RESULT",{claim,requestedModel:cfg.model,returnedModel:r.returnedModel??null,providerId:r.id,environment:process.env.NODE_ENV==="test"?"TEST":"RUNTIME",inputTokens:usage?.input_tokens,outputTokens:usage?.output_tokens,reasoningTokens:usage?.output_tokens_details?.reasoning_tokens??null,incompleteReason:"incompleteReason" in r?r.incompleteReason:null,tools:r.calls.map(x=>x.name),issue:r.issue});
    if(!usage||actual>reserveUsd||!modelMatch(cfg.model,r.returnedModel))return false;return true;
   }).then(ok=>{if(!ok)throw Error("MODEL_USAGE_RECONCILIATION_REQUIRED")});
   return r;
@@ -322,6 +324,7 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
    lastWasOk=result.outcome.ok;lastCode=result.outcome.code;lastRefs=result.outcome.refs;return result;
   },
   close:(_,claim,code,proof)=>locked(async tx=>{const m=await pinned(tx,claim);
+   if(code==="MODEL_OUTPUT_RECOVERY_PENDING"){if(m.modelOutputRecoveryUsed||m.pending?.stage!=="SETTLED"||m.pending.decision?.issue!=="MODEL_RESPONSE_INCOMPLETE"||!lastReply?.usage||lastReply.incompleteReason!=="max_output_tokens"||lastReply.calls.length||m.pending.decision.calls.length)throw Error("MODEL_OUTPUT_RECOVERY_NOT_PROVEN");m.modelOutputRecoveryUsed=true;await audit(tx,"MODEL_OUTPUT_RECOVERY",{claim,providerId:lastReply.id,priorCountRetained:m.calls,priorSpendRetained:m.charge,reason:lastReply.incompleteReason});}
    if(code==="WAITING"){const cur=await current(tx,m);if(!proof||!cur||cur.fp!==m.eventFingerprint||!cur.f.waits?.some(d=>d.dependencyId===proof.dependencyId&&d.wakeOn===proof.wakeOn))throw new CasePreflightHold("CASE_SNAPSHOT_SUPERSEDED");await audit(tx,"WAIT_DEPENDENCY",{dependencyId:proof.dependencyId,wakeOn:proof.wakeOn,dueAt:proof.dueAt});
     // A timer merely wakes the same native case. Only a later model-selected,
     // source- and consent-bound outbound action may queue a reminder.

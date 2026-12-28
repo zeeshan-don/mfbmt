@@ -14,7 +14,7 @@ export const stockCostTool=tool("calculate_commercial_plan","Calculate exact cur
 export const supplierTools=[tool("research_supplier_candidates","Research scoped supplier candidates; unknown coverage yields preliminary catalogue leads and grouped clarification drafts only, never an assumed shortage or dispatch permission.",lineSet),tool("rank_supplier_candidates","Rank real research evidence, not named external recipients; return a versioned plan.",lineSet),tool("prepare_and_queue_rfq","Queue and dispatch exclusively nonbinding, grouped requests to eligible contacts in the current locked plan.",{planDigest:str})];
 type InputItem=Record<string,unknown>;
 const call=z.object({type:z.literal("function_call"),id:z.string().max(256).optional(),call_id:z.string().regex(/^[A-Za-z0-9_.:-]{1,180}$/),name:z.string().max(100),arguments:z.string().max(60000)}).passthrough();
-const response=z.object({id:z.string().min(1).max(256),model:z.string().min(1).max(128).optional(),status:z.string(),output:z.array(z.record(z.unknown())).max(32),usage:z.object({input_tokens:z.number().int().nonnegative(),output_tokens:z.number().int().nonnegative(),input_tokens_details:z.object({cached_tokens:z.number().int().nonnegative().optional()}).passthrough().optional()}).passthrough().nullable().optional()});
+const response=z.object({id:z.string().min(1).max(256),model:z.string().min(1).max(128).optional(),status:z.string(),incomplete_details:z.object({reason:z.string()}).passthrough().nullable().optional(),output:z.array(z.record(z.unknown())).max(32),usage:z.object({input_tokens:z.number().int().nonnegative(),output_tokens:z.number().int().nonnegative(),output_tokens_details:z.object({reasoning_tokens:z.number().int().nonnegative().optional()}).passthrough().optional(),input_tokens_details:z.object({cached_tokens:z.number().int().nonnegative().optional()}).passthrough().optional()}).passthrough().nullable().optional()});
 export class AgentWireError extends Error {constructor(readonly code:string,readonly retryable=false,readonly retryAfterMs=0,readonly httpStatus:number|null=null){super(code)}}
 export type AgentWireConfig={purpose?:"case_planner"|"case_governor"|"outbound_governor";provider?:"openai"|"gemini";key:string;model:string;effort:string;maxOutput:number;timeoutMs:number;inputRate:number;outputRate:number};
 export function configuredWire():AgentWireConfig|null {
@@ -30,6 +30,7 @@ export function configuredWire():AgentWireConfig|null {
  * configured ceiling or arbitrary provider/tool result. Runtime meters this
  * exact new ceiling before the provider call. */
 export function effectiveStructuredOutputConfig(c:AgentWireConfig,frame:import("./casePlanner").CaseFrame|null,tools:Record<string,unknown>[]):AgentWireConfig{
+ if(c.purpose==="case_planner"&&frame?.facts.modelOutputRecoveryPending===true&&tools.some(t=>t.name==="request_choose_supplier_shortlist"&&typeof t.parameters==="object"&&t.parameters!==null&&"properties" in t.parameters&&typeof t.parameters.properties==="object"&&t.parameters.properties!==null&&"lineChoices" in t.parameters.properties)){return {...c,effort:["max","xhigh","high"].includes(c.effort)?"medium":c.effort};}
  if(c.purpose!=="case_planner"||!frame||process.env.ARGUS_RESPONSES_MAX_OUTPUT_TOKENS!==undefined||process.env.ARGUS_RESPONSES_OUTREACH_GRANT!==undefined||process.env.ARGUS_CONTROLLED_MAIL_ROUTE)return c;
  const names=new Set(tools.map(t=>t.name));
  const rows=frame.facts.stockRows,offers=frame.facts.supplierOfferProgress;
@@ -46,7 +47,9 @@ export async function responsesTurn(config:AgentWireConfig,input:InputItem[],too
  let raw:unknown;try{const t=await r.text();if(t.length>600000)throw Error();raw=JSON.parse(t)}catch{throw new AgentWireError("MODEL_RESPONSE_INVALID")}
  const parsed=response.safeParse(raw);if(!parsed.success)throw new AgentWireError("MODEL_RESPONSE_INVALID");
  const data=parsed.data,items:InputItem[]=[],calls:z.infer<typeof call>[]=[],seen=new Set<string>();
- let issue:string|null=data.status==="completed"?null:"MODEL_RESPONSE_INCOMPLETE";
+ // Never expose half-built argument or encrypted reasoning items from an incomplete response.
+ if(data.status!=="completed")return {id:data.id,...(data.model?{returnedModel:data.model}:{}),usage:data.usage??null,calls,items,issue:"MODEL_RESPONSE_INCOMPLETE",incompleteReason:data.status==="incomplete"&&data.incomplete_details?.reason==="max_output_tokens"?"max_output_tokens":null};
+ let issue:string|null=null;
  for(const elem of data.output){
   if(elem.type==="reasoning"){if(typeof elem.encrypted_content==="string"&&elem.encrypted_content.length<=240000)items.push({type:"reasoning",id:elem.id,encrypted_content:elem.encrypted_content,summary:[]});continue}
   if(elem.type==="function_call"){const checked=call.safeParse(elem);if(!checked.success||seen.has(checked.data.call_id)||checked.data.arguments.length>12000&&!(config.purpose==="case_planner"&&config.maxOutput>2048&&["request_choose_supplier_shortlist","supplier_record_supplier_offers"].includes(checked.data.name)&&tools.some(t=>t.name===checked.data.name))){issue="MODEL_CALL_INVALID";break}seen.add(checked.data.call_id);const {type,id,call_id,name,arguments:args}=checked.data;const item={type,id,call_id,name,arguments:args};calls.push(item);items.push(item);continue}

@@ -591,6 +591,8 @@ export async function createSalesOrderFromAcceptance(
     idempotencyKey?: string | null;
     /** Internal, server-only exact native email acceptance recheck under the order transaction. */
     verifyNativeEmailBeforeInsert?:(tx:Prisma.TransactionClient)=>Promise<boolean>;
+    /** Atomically bind the exact native buyer review before stock holds become committed. */
+    finalizeNativeEmailAfterInsert?:(tx:Prisma.TransactionClient,orderId:string)=>Promise<boolean>;
   },
 ): Promise<SalesOrderCreationResult> {
   const quotation = await loadQuotationSnapshot(input.quotationId);
@@ -763,6 +765,7 @@ export async function createSalesOrderFromAcceptance(
         },
       });
 
+      if(input.finalizeNativeEmailAfterInsert&&(!input.verifyNativeEmailBeforeInsert||source!=="EMAIL_ACCEPTANCE"||!await input.finalizeNativeEmailAfterInsert(tx,order.id)))throw Error("The exact native buyer acceptance could not be bound to the newly created order.");
       await tx.customerQuotation.update({
         where: { id: quotation.id },
         data: { outcome: "WON", outcomeAt: acceptedAt, outcomeReason: input.resolution?.reason?.trim() || "Customer accepted; sales order created." },

@@ -19,7 +19,7 @@ import {readVerifiedPausedSalesConsent} from "./existingTenantIntakePolicy";
 import {parseEmailAddress} from "../intake/identity";
 import {requireTenantId} from "../tenant";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
-import {caseInspectShortlistTool,caseChooseShortlistTool,caseChooseCompactShortlistTool,inspectCaseShortlist,selectCaseShortlist,projectCaseShortlist} from "./caseShortlist";
+import {caseInspectShortlistTool,caseChooseShortlistTool,caseChooseCompactShortlistTool,inspectCaseShortlist,selectCaseShortlist,projectCaseShortlist,smallOutputCompactShortlistEnabled} from "./caseShortlist";
 import {preliminaryWorkSummary} from "./preliminarySupplierResearch";
 import {caseRfqPlanDigest} from "./responsesSourcing";
 import {buildPlanPayload} from "../unattended/planning";
@@ -29,7 +29,7 @@ type Tx=Prisma.TransactionClient;
 export type CaseJob={enquiryId:string;jobId:string;workerId:string;attempt:number};
 export type FileObservation={id:string;sha:string;grant:string;code:string};
 export type Recent={file?:FileObservation;targetLines?:string[];event:string;version:string;action:string;code:string;ok:boolean;refs:string[]};
-export type Memory={modelRateLimit?:{failures:number;jobId?:string;proof?:string;notBefore?:number;expiresAt?:number;exhausted?:boolean};files?:FileObservation[];pending?:import("./caseRecovery").Pending;restore?:import("./caseRecovery").Pending;revision:number;version:string;calls:number;charge:number;last:string;history:Recent[];claim?:string;held?:boolean;resultKey?:string;eventFingerprint?:string;lastWake?:string;lastProof?:string;reads?:Record<string,string>;lastGovernorVersion?:string;eventContinuationCalls?:Record<string,number>;activeEventContinuation?:string};
+export type Memory={modelOutputRecoveryUsed?:true;modelRateLimit?:{failures:number;jobId?:string;proof?:string;notBefore?:number;expiresAt?:number;exhausted?:boolean};files?:FileObservation[];pending?:import("./caseRecovery").Pending;restore?:import("./caseRecovery").Pending;revision:number;version:string;calls:number;charge:number;last:string;history:Recent[];claim?:string;held?:boolean;resultKey?:string;eventFingerprint?:string;lastWake?:string;lastProof?:string;reads?:Record<string,string>;lastGovernorVersion?:string;eventContinuationCalls?:Record<string,number>;activeEventContinuation?:string};
 export const hash=(v:string)=>createHash("sha256").update(v).digest("hex");
 const warehouseTimer:ToolSpec={type:"function",name:"schedule_warehouse_recheck",description:"Schedule one delayed, source-bound warehouse recheck for lines with unknown stock. A warehouse timer does not authorize sourcing or sending.",strict:true,parameters:{type:"object",properties:{},required:[],additionalProperties:false}};
 type Stored={calls?:number;nextAt?:string;boundMedia?:Record<string,string>;unknownStockCount?:number;probe?:unknown;probeRounds?:number;sourceVersion?:string;read?:boolean;demand?:boolean;stock?:boolean;pricedStock?:string;researched?:boolean;ranked?:string;rfq?:boolean;boundStockDraft?:string;uncheckedRows?:number;remainingInputs?:number;sourceAccountingUnverified?:boolean};
@@ -125,7 +125,7 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
  // The immutable, source-version-bound digest is also needed after a fresh
  // planner context. No previous model/tool history is required to cite it;
  // prepareStockQuotation still recalculates and verifies the complete plan.
- const compactShortlist=triage==="DEMAND"&&s.researched===true&&await tx.enquiryItem.count({where:{organizationId:tenant,enquiryId:enq,retiredAt:null,sourceKey:{startsWith:"responses:"+src.data.sourceId+":"}}})>20;
+ const compactShortlist=triage==="DEMAND"&&s.researched===true&&(smallOutputCompactShortlistEnabled()||await tx.enquiryItem.count({where:{organizationId:tenant,enquiryId:enq,retiredAt:null,sourceKey:{startsWith:"responses:"+src.data.sourceId+":"}}})>20);
  const pinnedStockDraft=typeof s.pricedStock==="string"&&/^[a-f0-9]{64}$/.test(s.pricedStock)?{...stockDraftTool,parameters:{...stockDraftTool.parameters,properties:{planDigest:{type:"string",enum:[s.pricedStock]}}}}:null;
  if(triage&&triage!=="DEMAND"){
   if(triage==="PENDING"&&available&&intakePhase!=="EXCEPTION")add(src.data.sourceId,src.version,"request",[...procurementToolSpec,...inspect,...(s.read?(blankAttachmentRequest?(attachmentIntent?[attachmentDispositionTool(attachmentIntent.proofDigest)]:[]):[caseDispositionTool]):[])]);
@@ -342,7 +342,7 @@ export async function executeNativeCaseAction(j:CaseJob,p:Pick,cfg:AgentWireConf
   }
   if(p.operation.spec.name==="inspect_supplier_shortlist"||p.operation.spec.name==="choose_supplier_shortlist"){
    const x=await db.$transaction(async tx=>{const src=await checked(tx);
-    if(p.operation.spec.name==="inspect_supplier_shortlist")return inspectCaseShortlist(tx,org,j.enquiryId,src.sourceVersion);
+    if(p.operation.spec.name==="inspect_supplier_shortlist")return inspectCaseShortlist(tx,org,j.enquiryId,src.sourceVersion,smallOutputCompactShortlistEnabled());
     const pick=await selectCaseShortlist(tx,org,j.enquiryId,src.sourceVersion,p.args);if(!pick.ok)return pick;
     const plan=await projectCaseShortlist(tx,org,j.enquiryId,src.sourceVersion,await buildPlanPayload(j.enquiryId,tx)),planDigest=caseRfqPlanDigest(plan,src.sourceVersion);
     const k="procurement.agent.run.v1:"+j.enquiryId,state=await tx.appSetting.findUniqueOrThrow({where:{organizationId_key:{organizationId:org,key:k}}}),s=parseJson<Stored|null>(state.value,null);if(!s?.researched||s.rfq||s.sourceVersion!==src.sourceVersion)throw Error("CASE_SHORTLIST_SOURCE_CHANGED");
