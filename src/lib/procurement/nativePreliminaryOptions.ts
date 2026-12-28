@@ -16,6 +16,8 @@ import {declaredSupplierBrands,knownManufacturerLabels,mandatoryLineManufacturer
 import {sourceFirstSourcingIntent,sourceExactCommercialQuantity} from "./sourceFirstCoverage";
 import type {Memory} from "./caseActions";
 import {lockCommercialEnquiry} from "../commercial/enquiryLock";
+import {readVerifiedBuyerClarificationDetails} from "./nativeBuyerClarificationReply";
+const effectiveDescription=(description:string,details:NonNullable<Awaited<ReturnType<typeof readVerifiedBuyerClarificationDetails>>>)=>details.length?description+" ("+details.map(f=>f.label+": "+f.value).join("; ")+")":description;
 
 type Tx=Prisma.TransactionClient;
 type Job={enquiryId:string;jobId:string;workerId:string;attempt:number};
@@ -116,9 +118,10 @@ async function currentGroups(c:Tx,org:string,enquiryId:string,src:{sourceId:stri
    for(const {row,l} of selected){
     const catalogue=await c.supplierProduct.findFirst({where:{organizationId:org,id:l.catalogueEvidence,supplierId:supplier.id,isDemo:false},select:{id:true,title:true,lastSeenAt:true,sourceUrl:true}});if(!catalogue||!fresh(catalogue.lastSeenAt,30*86400000))continue;
     if(declaredSupplierBrands(supplier.brands).length&&!supplierCoversManufacturer(supplier.brands,await mandatoryLineManufacturer(c,row,await knownManufacturerLabels(c))))continue;
+    const details=await readVerifiedBuyerClarificationDetails(c,org,enquiryId,row.id);if(details===null)continue;
     const ev=parseJson<{quantityText:string;unitText:string}>(row.extractedJson,{quantityText:"",unitText:""});
     proofs.push([row.id,row.sourceKey,row.description,row.quantity,row.unit,sha(row.extractedJson??""),sha(row.matchedStockJson??""),catalogue.id,catalogue.title,catalogue.lastSeenAt.toISOString(),catalogue.sourceUrl]);
-    text.push(preliminaryRfqRow({lineNo:row.lineNo,description:row.description,quantityText:ev.quantityText,unitText:ev.unitText},format));
+    text.push(preliminaryRfqRow({lineNo:row.lineNo,description:effectiveDescription(row.description,details),quantityText:ev.quantityText,unitText:ev.unitText},format));
    }
    if(!proofs.length)continue;
    const lineIds=proofs.map(x=>String(x[0]));const proof=seal([receipt.id,supplier.id,address,supplier.lastVerifiedAt?.toISOString(),proofs]);
@@ -132,7 +135,8 @@ async function currentGroups(c:Tx,org:string,enquiryId:string,src:{sourceId:stri
  // public search receipts, not a promoted supplier or ordinary shortage candidate.
  const publicGroups=src.allowPublicResearch?await (await import("./preliminaryPublicResearch")).publicPreliminaryGroups(c,org,enquiryId,{...src,allowPublicResearch:true},all,company?.inventoryMode,company?.procurementProfile):[];
  for(const g of publicGroups){
-  const rows=g.rows; // source-bound public eligibility already checks complete description (up to 600 chars).
+  const rows=[];
+  for(const item of g.rows){const details=await readVerifiedBuyerClarificationDetails(c,org,enquiryId,item.row.id);if(details!==null)rows.push({...item,details});}
   if(!rows.length)continue;
   const lineIds=rows.map(x=>x.row.id);
   const proofs=rows.map(({row,proof,receiptId})=>{
@@ -142,7 +146,7 @@ async function currentGroups(c:Tx,org:string,enquiryId:string,src:{sourceId:stri
   });
   const proof=seal([g.supplierId,g.address,proofs]),groupId=seal([org,enquiryId,src.sourceVersion,g.supplierId,g.address,proof]);
   const subject=preliminaryRfqSubject(groupId,src.title??"Product enquiry",lineIds.length,format);
-  const text=rows.map(({row})=>{const ev=parseJson<{quantityText:string;unitText:string}>(row.extractedJson,{quantityText:"",unitText:""});return preliminaryRfqRow({lineNo:row.lineNo,description:row.description,quantityText:ev.quantityText,unitText:ev.unitText},format);});
+  const text=rows.map(({row,details})=>{const ev=parseJson<{quantityText:string;unitText:string}>(row.extractedJson,{quantityText:"",unitText:""});return preliminaryRfqRow({lineNo:row.lineNo,description:effectiveDescription(row.description,details),quantityText:ev.quantityText,unitText:ev.unitText},format);});
   const body=preliminaryRfqBody(text,format);
   if(body.length<=15000)mergeGroup({groupId,supplierId:g.supplierId,address:g.address,lineIds,proof,subject,body},text);
  }
@@ -324,7 +328,9 @@ async function groupEvidence(c:Tx,org:string,enquiryId:string,group:Group,versio
  if(rows.length!==group.lineIds.length)return null;
  const safeTitle=title??"Product enquiry";
  if(format==="RFQ_V2"&&group.subject!==preliminaryRfqSubject(group.groupId,safeTitle,rows.length,format))return null;
- return {kind:"NONBINDING_PRELIMINARY_OPTIONS",groupId:group.groupId,sourceVersion:version,stockAssumed:false,commercialUse:false,orderUnitAssumed:false,...(format==="RFQ_V2"?{rfqFormat:"RFQ_V2",sourceTitle:safeTitle,groupedLineCount:rows.length}:{}),lines:rows.map(r=>{const ev=parseJson<{quantityText?:string;unitText?:string}>(r.extractedJson,{});return {lineNo:r.lineNo,description:r.description,buyerQuantityWording:ev.quantityText??null,buyerUnitWording:ev.unitText??null};})};
+ const lines=[];
+ for(const row of rows){const details=await readVerifiedBuyerClarificationDetails(c,org,enquiryId,row.id);if(details===null)return null;const ev=parseJson<{quantityText?:string;unitText?:string}>(row.extractedJson,{});lines.push({lineNo:row.lineNo,description:effectiveDescription(row.description,details),buyerQuantityWording:ev.quantityText??null,buyerUnitWording:ev.unitText??null,...(details.length?{verifiedBuyerClarification:details}:{})});}
+ return {kind:"NONBINDING_PRELIMINARY_OPTIONS",groupId:group.groupId,sourceVersion:version,stockAssumed:false,commercialUse:false,orderUnitAssumed:false,...(format==="RFQ_V2"?{rfqFormat:"RFQ_V2",sourceTitle:safeTitle,groupedLineCount:rows.length}:{}),lines};
 }
 
 /** Historical proof of the exact issued threadless options request. A reply can
