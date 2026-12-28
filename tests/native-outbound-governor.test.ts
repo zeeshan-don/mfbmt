@@ -14,7 +14,7 @@ it("routes exact native messages through Astra Responses, keeps independent mete
  let providerCalls=0,mode:"pass"|"block"|"retry"|"wrong-model"="pass";
  vi.stubGlobal("fetch",async (input:RequestInfo|URL,init?:RequestInit)=>{
   expect(String(input)).toBe("https://api.openai.com/v1/responses");
-  const request=JSON.parse(String(init?.body));expect(request.model).toBe("gpt-6.3-astra");expect(request.tools.map((x:{name:string})=>x.name)).toEqual(["record_outbound_verdict"]);expect(request.tool_choice).toBe("required");
+  const request=JSON.parse(String(init?.body));expect(request.model).toBe("gpt-6.3-astra");expect(request.tools.map((x:{name:string})=>x.name)).toEqual(["record_outbound_verdict"]);expect(request.tool_choice).toBe("required");const packet=JSON.parse(request.input[0].content);expect(packet.untrustedEvidence).toMatchObject({kind:"CLARIFICATION",subject:"Request for a nonbinding quotation",html:null,attachmentHashes:[],evidence:{sourceVersion:"a".repeat(64),lines:[{description:"Valve",quantity:2,unit:null}],commercialUse:false}});expect(typeof packet.untrustedEvidence.body).toBe("string");expect(packet.sourceDigest).toMatch(/^[a-f0-9]{64}$/);
   expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fixture-astra");providerCalls++;
   if(mode==="retry")return new Response("",{status:503});
   return Response.json({id:"recorded-review-"+providerCalls,status:"completed",model:mode==="wrong-model"?"gpt-6.2-sol":"gpt-6.3-astra",usage:{input_tokens:50,output_tokens:20},output:[{type:"function_call",call_id:"verdict-"+providerCalls,name:"record_outbound_verdict",arguments:JSON.stringify(mode==="block"?{decision:"BLOCK",issue:"COMMITMENT",draftExcerpt:"we accept your offer"}:{decision:"PASS",issue:"NONE",draftExcerpt:""})}]});

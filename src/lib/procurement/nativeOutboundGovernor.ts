@@ -54,7 +54,10 @@ export function nativeOutboundReviewer(message:Message,input:OutboundGovernorInp
   if(await requireTenantId()!==org||options.enquiryId!==enquiryId)return failure("NATIVE_REVIEW_SCOPE_CHANGED");
   const cfg=configuration();if(!cfg)return failure("NATIVE_GOVERNOR_CONFIGURATION_REQUIRED","unconfigured");
   const digest=outboundGovernorDigest(input),key=keyFor(message.id);
-  const request=[{role:"user",content:JSON.stringify({task:options.system+" Return the one record_outbound_verdict tool only.",untrustedEvidence:options.user,sourceDigest:digest})}];
+  // Keep the complete redacted evidence as structured JSON, avoiding another quoted JSON layer.
+  let evidence:unknown;try{evidence=JSON.parse(options.user);}catch{return failure("NATIVE_REVIEW_EVIDENCE_INVALID","invalid");}
+  if(!evidence||typeof evidence!=="object"||Array.isArray(evidence))return failure("NATIVE_REVIEW_EVIDENCE_INVALID","invalid");
+  const request=[{role:"user",content:JSON.stringify({task:options.system+" Return the one record_outbound_verdict tool only.",untrustedEvidence:evidence,sourceDigest:digest})}];
   const size=Buffer.byteLength(JSON.stringify([request,reviewTool]));
   if(size>100000)return failure("NATIVE_REVIEW_CONTEXT_LIMIT","invalid");
   const reserved=(Math.max(4096,size+4096)*cfg.inputRate+cfg.maxOutput*cfg.outputRate)/1e6,requestId=randomUUID();

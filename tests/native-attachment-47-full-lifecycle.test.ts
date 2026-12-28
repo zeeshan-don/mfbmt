@@ -58,7 +58,7 @@ it.each([false,true])("47-line verified attachment complete lifecycle with indep
    const url=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);expect(url.href).toBe("https://api.openai.com/v1/responses");
    const q=JSON.parse(String(init?.body));const response=(name:string,args:Record<string,unknown>)=>Response.json({id:"fixture-"+randomUUID(),model:q.model,status:"completed",output:[{type:"function_call",name,arguments:JSON.stringify(args),call_id:randomUUID()}],usage:{input_tokens:10,output_tokens:10}});
    if(q.model==="gpt-6.3-astra"){expect(q.tools.map((t:{name:string})=>t.name)).toEqual(["record_outbound_verdict"]);reviewCalls++;expect(JSON.stringify(q.input)).toContain("RFQ");if(reviewCalls===1){
-     const packet=JSON.parse(q.input[0].content),draft=JSON.parse(packet.untrustedEvidence),evidence=draft.evidence;
+     const packet=JSON.parse(q.input[0].content),draft=packet.untrustedEvidence,evidence=draft.evidence;
      expect(evidence.sourceDerivedMaterialTitle).toBe("Material Schedule");expect(evidence.groupedLineCount).toBe(47);expect(evidence.lines).toHaveLength(47);
      expect(draft.subject).toContain(" - Material Schedule - 47 Line Items ");expect(draft.body.match(/This request is non-binding and does not constitute a purchase order[.]/g)).toHaveLength(1);
     }return response("record_outbound_verdict",{decision:"PASS",issue:"NONE",draftExcerpt:""});}

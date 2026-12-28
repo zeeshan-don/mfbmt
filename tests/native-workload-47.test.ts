@@ -48,7 +48,7 @@ it("large original under default 24: retained earlier turns and verified distinc
    const url=new URL(typeof input==="string"||input instanceof URL?input.toString():input.url);expect(url.href).toBe("https://api.openai.com/v1/responses");
    const q=JSON.parse(String(init?.body));const response=(name:string,args:Record<string,unknown>)=>Response.json({id:"fixture-"+randomUUID(),model:q.model,status:"completed",output:[{type:"function_call",name,arguments:JSON.stringify(args),call_id:randomUUID()}],usage:{input_tokens:10,output_tokens:10}});
    if(q.model==="gpt-6.3-astra"){expect(q.tools.map((t:{name:string})=>t.name)).toEqual(["record_outbound_verdict"]);
-    const packet=JSON.parse(q.input[0].content),draft=JSON.parse(packet.untrustedEvidence),evidence=draft.evidence;
+    const packet=JSON.parse(q.input[0].content),draft=packet.untrustedEvidence,evidence=draft.evidence;
     expect(evidence.sourceDerivedMaterialTitle).toBe("SS Material Schedule");expect(evidence.groupedLineCount).toBe(evidence.lines.length);expect(draft.subject).toContain(" - SS Material Schedule - "+evidence.groupedLineCount+" Line Items ");
     reviewCalls++;return response("record_outbound_verdict",{decision:"PASS",issue:"NONE",draftExcerpt:""});}
    expect(q.model).toBe("gpt-6.2-sol");
