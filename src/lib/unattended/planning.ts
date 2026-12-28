@@ -2390,8 +2390,7 @@ async function claimCommercialDispatch(
         customerEmail: true, items: { select: { supplierOfferId: true, procureQuantity: true } },
       } });
       liveRecipient = quote?.customerEmail;
-      if(quote)reason=(await (await import("../procurement/stockDraftEvidence")).stockQuoteBlock(tx,message.organizationId,message.enquiryId,documentId))??undefined;
-      if (quote) {offerIds = procurementOfferIds(quote.items);quoteId=documentId;}
+      if (quote) {offerIds = procurementOfferIds(quote.items);quoteId=documentId;reason=(await (await import("../procurement/stockDraftEvidence")).stockQuoteDispatchBlock(tx,{organizationId:message.organizationId,enquiryId:message.enquiryId,quoteId:documentId,ownerWorkflow,offerIds}))??undefined;}
     } else if (documentId && message.kind === "CUSTOMER_PO") {
       const po = await tx.purchaseOrder.findUnique({ where: { id: documentId }, select: {
         supplier: { select: { email: true } }, lines: { select: { supplierOfferId: true } },salesOrder:{select:{quotationId:true}},
@@ -2409,7 +2408,7 @@ async function claimCommercialDispatch(
         select: { salesOrder: { select: { customerEmail: true } } } }))?.salesOrder.customerEmail;
     }
     if (!matchesCommercialRecipient(message.recipient, liveRecipient)) reason = changedCommercialRecipient;
-    if (!reason && offerIds.length) {
+    if (!reason && offerIds.length && message.kind!=="CUSTOMER_QUOTE") {
       reason = (await commercialProposalBlock(tx, { organizationId: message.organizationId, enquiryId: message.enquiryId,
         ownerWorkflow, offerIds,quoteId })) ?? undefined;
     }

@@ -54,6 +54,14 @@ export async function prepareStockQuotation(tx:Tx,org:string,enquiryId:string,sr
  await tx.appSetting.create({data:{organizationId:org,key:sourceKey(result.quotationId),value:JSON.stringify(a)}});
  return {ok:true,code:"STOCK_DRAFT_NEEDS_BINDING",recordIds:[result.quotationId],evidenceRefs:[src.sourceId,...plan.evidenceRefs],data:{status:"AWAITING_APPROVAL"},retryable:false};
 }
+/** Recheck both stock and proposal authority in the locked dispatch transaction. */
+export async function stockQuoteDispatchBlock(c:Tx,input:{organizationId:string;enquiryId:string;quoteId:string;ownerWorkflow:boolean;offerIds:readonly (string|null)[]}){
+ const {organizationId:org,enquiryId,quoteId}=input;
+ const marker=await c.appSetting.findFirst({where:{organizationId:org,key:sourceKey(quoteId)},select:{key:true}});
+ if(!marker&&await c.appSetting.findFirst({where:{organizationId:org,key:"procurement.partner.quote.v1:"+quoteId},select:{key:true}}))return (await import('./partnerQuote')).partnerQuoteDispatchBlock(c,input);
+ const reason=await stockQuoteBlock(c,org,enquiryId,quoteId);
+ return reason??(await import('../commercial/proposalDispatchEvidence')).commercialProposalBlock(c,input);
+}
 export async function stockQuoteBlock(c:Tx,org:string,enquiryId:string,quoteId:string,acceptedAt?:Date){
  const hold="The stock valuation, available quantity, commercial terms or recipient changed. Prepare a current quotation before sending.";
  const marker=await c.appSetting.findFirst({where:{organizationId:org,key:sourceKey(quoteId)}});

@@ -98,7 +98,31 @@ export async function invalidatePartnerQuote(org:string,enquiryId:string,quoteId
 export async function partnerQuoteBlock(tx:Tx,org:string,enquiryId:string,quoteId:string,acceptedAt?:Date){
  return withOrdinaryWorkbookRead(tx,c=>partnerQuoteBlockInner(c,org,enquiryId,quoteId,acceptedAt));
 }
-async function partnerQuoteBlockInner(tx:Tx,org:string,enquiryId:string,quoteId:string,acceptedAt?:Date):Promise<string|null>{
+type VerifiedDispatchLink={itemId:string;versionId:string;linkDigest:string;versionDigest:string};
+/** Final dispatch only: the complete partner guard obtains exact same-transaction
+ * authority; the generic proposal guard is redundant only for precisely those
+ * reread links and versions. No proof is accepted from a caller or reused. */
+export async function partnerQuoteDispatchBlock(tx:Tx,input:{organizationId:string;enquiryId:string;quoteId:string;ownerWorkflow:boolean;offerIds:readonly (string|null)[]}):Promise<string|null>{
+ const {organizationId:org,enquiryId,quoteId}=input;
+ return withOrdinaryWorkbookRead(tx,async c=>{
+  const verified=new Map<string,VerifiedDispatchLink>();
+  const reason=await partnerQuoteBlockInner(c,org,enquiryId,quoteId,undefined,verified);
+  if(reason)return reason;
+  const ids=[...new Set(input.offerIds.filter((id):id is string=>!!id))];
+  const generic=()=>import('../commercial/proposalDispatchEvidence').then(m=>m.commercialProposalBlock(c,input));
+  if(!ids.length||ids.length!==verified.size||ids.some(id=>!verified.has(id)))return generic();
+  const [links,versions,quote]=await Promise.all([
+   c.supplierOffer.findMany({where:{organizationId:org,id:{in:ids}}}),
+   c.sourcingOfferVersion.findMany({where:{organizationId:org,enquiryId,id:{in:[...verified.values()].map(p=>p.versionId)}}}),
+   c.customerQuotation.findFirst({where:{organizationId:org,enquiryId,id:quoteId},include:{items:true}})
+  ]);
+  const currentIds=quote?.items.filter(l=>l.procureQuantity>0).map(l=>l.supplierOfferId);
+  if(!currentIds||currentIds.length!==ids.length||currentIds.some(id=>!id||!verified.has(id))||new Set(currentIds).size!==ids.length||links.length!==ids.length||versions.length!==ids.length)return hold;
+  for(const l of links){const proof=verified.get(l.id),v=versions.find(x=>x.id===proof?.versionId);if(!proof||!v||l.enquiryItemId!==proof.itemId||l.sourcingOfferVersionId!==proof.versionId||v.enquiryItemId!==proof.itemId||h(l)!==proof.linkDigest||h(v)!==proof.versionDigest)return hold;}
+  return null;
+ });
+}
+async function partnerQuoteBlockInner(tx:Tx,org:string,enquiryId:string,quoteId:string,acceptedAt?:Date,verified?:Map<string,VerifiedDispatchLink>):Promise<string|null>{
  const marker=await tx.appSetting.findFirst({where:{organizationId:org,key:key(quoteId)}});if(!marker)return null;
  const a=parseJson<Anchor|null>(marker.value,null),t=await readTerms(tx,org,enquiryId);
  if(!a||!t||a.org!==org||a.enquiryId!==enquiryId||a.quoteId!==quoteId||t.box.id!==a.boxId||t.buyer!==a.buyer||t.termsKey!==a.policyHash||t.priceKey!==a.priceKey)return hold;
@@ -130,6 +154,7 @@ async function partnerQuoteBlockInner(tx:Tx,org:string,enquiryId:string,quoteId:
     if(!blended||!new Prisma.Decimal(String(row.unitPrice)).equals(blended.unitSellingPrice)||!new Prisma.Decimal(String(row.costPrice)).equals(String(blended.unitCost)))return hold;
    }else if(row.leadTimeDays!==v.leadTimeDays+t.terms.extraDays)return hold;
   }else if(row.stockQuantity!==0||row.leadTimeDays!==v.leadTimeDays+t.terms.extraDays)return hold;
+  verified?.set(linked.id,{itemId:v.enquiryItemId,versionId:v.id,linkDigest:h(linked),versionDigest:h(v)});
  }
  if(stock&&!purchaseCost.equals(plan.standardTotal))return hold;
  return null;
