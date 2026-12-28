@@ -13,6 +13,7 @@ import {readEffectiveNativePolicyJson,nativeCommercialConsentKey} from "./native
 import {ordinaryFullQuantityCompatible} from "./ordinaryQuantity";
 import {sourceFirstSourcingIntent} from "./sourceFirstCoverage";
 import {z} from "zod";
+import {currentNegotiationReply} from "./currentNegotiationReply";
 export type FirmClient=Prisma.TransactionClient;
 type Keys={org:string;enquiryId:string;threadId:string;itemId:string;replyId:string;eventId:string;price:string;currency:string;offerVersionId?:string};
 type EventProof={ordinary?:boolean;doc?:{sha256:string};proofDigest?:string;nativeId:string;connectionId:string;provider:string;replyId:string;requestId:string;complete:boolean};
@@ -275,7 +276,7 @@ export async function verifiedPartnerOffer(tx:FirmClient,k:Keys,quoteId?:string)
  const sent=await tx.outboundMessage.findFirst({where:{id:request.outboundMessageId,organizationId:org,status:"SENT",kind:"SUPPLIER_RFQ",operationKey:request.operationKey,providerMessageId:request.providerMessageId,recipient:{equals:seller,mode:"insensitive"}}});
  if(d.ordinary&&(await ordinaryCaseSupplierContact(tx,{org,enquiryId,supplierId:thread.supplierId,seller,request,at:ev.receivedAt}))?.domain!==ordinaryDomain)return null;
  const supplier=await tx.supplier.findFirst({where:{id:thread.supplierId,organizationId:org,...(d.ordinary?{status:{in:["ACTIVE","UNVERIFIED"]},isDemo:false}:{status:"ACTIVE",identityStatus:"VERIFIED"}),doNotContact:false,bouncedAt:null,email:{equals:seller,mode:"insensitive"}}});
- if(!sent||!supplier)return null;
+ if(!sent||!supplier||!await currentNegotiationReply(tx,request,source,ev.receivedAt))return null;
  const signed=await buyerCatalogueState(tx,org,buyer,request.sentAt);if(signed.kind==="INVALID"||(signed.kind==="ABSENT"&&!d.ordinary))return null;
  const unit=procurementUnit(item.unit??""),frozen=parseJson<{rfqLineSnapshot?:Frozen[]}>(request.decisionJson,{}).rfqLineSnapshot;
  const match=frozen?.filter(x=>x.enquiryItemId===item.id);

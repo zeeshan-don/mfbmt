@@ -31,7 +31,7 @@ function fixture(literalWording=wording,fromStock=0){
  const evidence=()=>JSON.stringify({kind:"ORDINARY_DOMAIN_MAIL_V1",domain:"supplier.test",rawDigest:claim.jti,attachmentDigest:null,claim});
  const event={receivedAt,senderAddress:proc,recipient:seller,body};
  const plan={id:"plan1",planJson:JSON.stringify({synthetic:true}),hash:bodySha(JSON.stringify({synthetic:true}))};let freezeProof:string|null=null;const companion=new Map<string,string>();
- const req={id:"req1",organizationId:org,enquiryId:"e1",kind:"RFQ_INITIAL",status:"SENT",recipient:seller,senderAddress:proc,sentAt,createdAt:new Date(now-70_000),outboundMessageId:"out1",providerMessageId:"provider1",operationKey:"rfq-initial:plan1:s1",decisionJson:JSON.stringify({rfqLineSnapshot:[frozen],planHash:plan.hash,responsesOutreachGrant:"recording"})};
+ const req={id:"req1",organizationId:org,enquiryId:"e1",threadId:"t1",kind:"RFQ_INITIAL",status:"SENT",recipient:seller,senderAddress:proc,sentAt,createdAt:new Date(now-70_000),outboundMessageId:"out1",providerMessageId:"provider1",operationKey:"rfq-initial:plan1:s1",decisionJson:JSON.stringify({rfqLineSnapshot:[frozen],planHash:plan.hash,responsesOutreachGrant:"recording"})};
  let catalogue:string|null=null,ordinary=true,stock=[{quantityOnHand:fromStock,quantityReserved:0,lastUpdatedAt:old}],products=[p],relations=[rel],duplicate=1;
  const thread={id:"t1",supplierId:"s1",correlationToken:"TOKEN1"};
  const tx={

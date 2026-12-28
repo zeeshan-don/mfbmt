@@ -1,0 +1,15 @@
+import {expect,it,vi} from "vitest";
+import type {Prisma} from "@prisma/client";
+import {currentNegotiationReply} from "../src/lib/procurement/currentNegotiationReply";
+const initial={id:"initial",organizationId:"tenant",enquiryId:"case",threadId:"thread",recipient:"seller@example.test",senderAddress:"purchase@example.test",providerMessageId:"first",sentAt:new Date(1000)};
+const one={id:"round1",kind:"NEGOTIATION",providerMessageId:"r1",outboundMessageId:"out1",operationKey:"op1",providerThreadId:"mail-thread",sentAt:new Date(2000)};
+const two={...one,id:"round2",providerMessageId:"r2",outboundMessageId:"out2",operationKey:"op2",sentAt:new Date(3000)};
+function fixture(rows:typeof one[],ledger=true){
+ const findMany=vi.fn(async({where}:{where:{sentAt:{lt:Date,gt:Date}}})=>rows.filter(r=>r.sentAt<where.sentAt.lt&&r.sentAt>where.sentAt.gt));
+ const findFirst=vi.fn(async()=>ledger?{id:"out"}:null);
+ return {tx:{sourcingMessage:{findMany},outboundMessage:{findFirst}} as unknown as Prisma.TransactionClient,findMany,findFirst};
+}
+const reply=(parent:string,refs="",providerThreadId="mail-thread")=>({inReplyTo:parent,referencesHeader:refs,providerThreadId});
+it("keeps initial offer received before later negotiations authoritative",async()=>{const f=fixture([two,one]);expect(await currentNegotiationReply(f.tx,initial,reply("first"),new Date(1500))).toBe(true);expect(f.findFirst).not.toHaveBeenCalled();expect(f.findMany).toHaveBeenCalledWith(expect.objectContaining({where:expect.objectContaining({organizationId:"tenant",enquiryId:"case",threadId:"thread",recipient:initial.recipient,senderAddress:initial.senderAddress,kind:"NEGOTIATION",status:"SENT",mailboxRole:"PROCUREMENT"})}));});
+it("rejects old initial and old negotiation parent despite provider thread, accepts latest direct/ref or opaque provider-native parent",async()=>{const f=fixture([two,one]);for(const parent of ["first","<r1>"])expect(await currentNegotiationReply(f.tx,initial,reply(parent),new Date(4000))).toBe(false);expect(await currentNegotiationReply(f.tx,initial,reply("r2"),new Date(4000))).toBe(true);expect(await currentNegotiationReply(f.tx,initial,reply("opaque", "<first> <r2>"),new Date(4000))).toBe(true);expect(await currentNegotiationReply(f.tx,initial,reply("opaque"),new Date(4000))).toBe(true);expect(await currentNegotiationReply(f.tx,initial,reply("opaque","","wrong"),new Date(4000))).toBe(false);expect(f.findFirst).toHaveBeenCalledWith(expect.objectContaining({where:expect.objectContaining({id:"out2",organizationId:"tenant",operationKey:"op2",kind:"SUPPLIER_RFQ",channel:"EMAIL",relatedType:"Enquiry",relatedId:"case",status:"SENT",recipient:initial.recipient,providerMessageId:"r2",providerThreadId:"mail-thread",sentAt:two.sentAt})}));});
+it("fails closed if the latest receipt is missing or timestamp ordering ambiguous",async()=>{const f=fixture([two,one],false);expect(await currentNegotiationReply(f.tx,initial,reply("r2"),new Date(4000))).toBe(false);const g=fixture([two,{...one,sentAt:two.sentAt}]);expect(await currentNegotiationReply(g.tx,initial,reply("r2"),new Date(4000))).toBe(false);});
