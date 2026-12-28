@@ -133,6 +133,7 @@ export function quotationTaxRatePct(quotation: Pick<QuotationSnapshot, "subtotal
 export function compareAcceptanceToQuotation(
   quotation: QuotationSnapshot,
   input: CustomerAcceptanceInput,
+  validityReference = new Date(),
 ): { discrepancies: AcceptanceDiscrepancy[]; blocking: AcceptanceDiscrepancy[]; warnings: AcceptanceDiscrepancy[] } {
   const found: AcceptanceDiscrepancy[] = [];
   const effectiveTaxRate = quotationTaxRatePct(quotation);
@@ -151,7 +152,7 @@ export function compareAcceptanceToQuotation(
     });
   }
 
-  if (quotation.validityDate && quotation.validityDate.getTime() < Date.now()) {
+  if (quotation.validityDate && quotation.validityDate.getTime() < validityReference.getTime()) {
     found.push({
       code: "VALIDITY",
       severity: "BLOCKING",
@@ -589,8 +590,8 @@ export async function createSalesOrderFromAcceptance(
     actorLabel: string;
     resolution?: AcceptanceResolution | null;
     idempotencyKey?: string | null;
-    /** Internal, server-only exact native email acceptance recheck under the order transaction. */
-    verifyNativeEmailBeforeInsert?:(tx:Prisma.TransactionClient)=>Promise<boolean>;
+    /** Internal, server-only exact native email acceptance recheck under the order transaction. Return the verified provider receipt date, never a sender-supplied date. */
+    verifyNativeEmailBeforeInsert?:(tx:Prisma.TransactionClient)=>Promise<Date|null>;
     /** Atomically bind the exact native buyer review before stock holds become committed. */
     finalizeNativeEmailAfterInsert?:(tx:Prisma.TransactionClient,orderId:string)=>Promise<boolean>;
   },
@@ -616,7 +617,23 @@ export async function createSalesOrderFromAcceptance(
   const decision = input.resolution?.decision ?? null;
   if (decision === "REJECT") return { ok: false, error: "The customer's document was rejected; no sales order was created." };
 
-  const comparison = compareAcceptanceToQuotation(quotation, input);
+  // Only the exact native buyer worker has the two transactional scope
+  // callbacks. The public/manual/PO paths cannot supply an acceptance clock.
+  // Check the same durable authenticated provider receipt both before
+  // comparison and again in the transaction that records the order.
+  const nativeVerify = input.verifyNativeEmailBeforeInsert;
+  let providerReceiptAt: Date | null = null;
+  if (nativeVerify) {
+    if (input.source !== "EMAIL_ACCEPTANCE" || !input.finalizeNativeEmailAfterInsert || quotation.status !== "SENT" || decision != null) {
+      return { ok: false, error: "A current exact native email acceptance is required." };
+    }
+    providerReceiptAt = await db.$transaction(nativeVerify, {timeout:30000});
+    if (!providerReceiptAt || !Number.isFinite(providerReceiptAt.getTime()) || providerReceiptAt.getTime() > Date.now() ||
+        !quotation.validityDate || providerReceiptAt > quotation.validityDate) {
+      return { ok: false, error: "The verified buyer response did not arrive within the issued quotation validity." };
+    }
+  }
+  const comparison = compareAcceptanceToQuotation(quotation, input, providerReceiptAt ?? new Date());
   const revised = decision === "APPROVE_REVISED";
   // Accepting the original offer means the customer's changed values are
   // recorded and rejected: the order is built from the quotation snapshot. It
@@ -678,6 +695,7 @@ export async function createSalesOrderFromAcceptance(
   const source = input.source ?? "CUSTOMER_PO";
   const evidence = {
     ...(input.evidence ?? {}),
+    ...(providerReceiptAt ? {verifiedProviderReceiptAt:providerReceiptAt.toISOString()} : {}),
     quotationNumber: quotation.quoteNumber,
     quotationVersion: quotation.version,
     quotationTotal: quotation.total,
@@ -702,7 +720,11 @@ export async function createSalesOrderFromAcceptance(
   try {
     orderNumber = await nextNumber("SO");
     const created = await db.$transaction(async (tx) => {
-      if(input.verifyNativeEmailBeforeInsert&&(input.source!=="EMAIL_ACCEPTANCE"||!await input.verifyNativeEmailBeforeInsert(tx)))throw Error("The issued quotation or its verified buyer reply changed before the order was recorded.");
+      if(nativeVerify){
+        const currentReceipt=await nativeVerify(tx);
+        if(!currentReceipt||!providerReceiptAt||currentReceipt.valueOf()!==providerReceiptAt.valueOf())
+          throw Error("The issued quotation or its verified buyer reply changed before the order was recorded.");
+      }
       const order = await tx.salesOrder.create({
         data: {
           orderNumber,
