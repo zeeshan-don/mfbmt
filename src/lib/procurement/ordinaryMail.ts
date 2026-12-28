@@ -107,6 +107,19 @@ export async function verifyBuyerRequestDomainMail(bytes:Buffer,c:Envelope&{obse
  if(m.attachments.length){const f=m.attachments[0],src=c.attachments[0];if(!src||typeof f.filename!=="string"||f.filename!==src.filename||!f.content.length||f.content.length>131072||!f.content.equals(src.buffer)||(src.mimeType&&src.mimeType.toLowerCase()!==f.contentType.toLowerCase()))return null;}
  return sha(bytes);
 }
+/** A prequotation buyer clarification is an authenticated authored reply, not a
+ * new request. The sync layer has already verified the exact provider thread;
+ * this independently checks its signed parent or signed subject token. */
+export async function verifyBuyerClarificationDomainMail(bytes:Buffer,c:Envelope&{parent?:string|null;token:string}){
+ if(c.attachments.length||!c.parent&&!c.subject.toLowerCase().includes("[argus-clarify:"+c.token.toLowerCase()+"]"))return null;
+ const m=await alignedEnvelope(bytes,c);
+ if(!m)return null;
+ // Direct-parent matching is valid only when the observed parent is an exact
+ // signed Internet-Message-ID; provider-native IDs are never synthesized.
+ if(c.parent&&m.inReplyTo===c.parent)return sha(bytes);
+ if(c.subject.toLowerCase().includes("[argus-clarify:"+c.token.toLowerCase()+"]"))return sha(bytes);
+ return null;
+}
 /** A PO acknowledgement additionally requires the signed RFC parent itself.
  * A provider-native message ID is never treated as an Internet Message-ID. */
 export async function verifySupplierAcknowledgementDomainMail(bytes:Buffer,c:Envelope&{parent:string}){

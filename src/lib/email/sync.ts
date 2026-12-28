@@ -682,6 +682,15 @@ async function gmailMessage(
   });
   if(reset === "retry") return {ok:false,error:"TERMINAL_RESET_SOURCE_RETRY"};
   if(reset !== "none") return {ok:true,ingested:reset === "retained"};
+  if(mailboxContext?.role==="SALES"&&!mailboxContext.trial){
+    const clarification=await(await import("../procurement/nativeBuyerClarificationReply")).captureNativeBuyerClarificationReply({
+      ...supplierPacket,to:singleMailboxCheckAddress(header(payload,"To")),rawPlainBody:acc.plain.trim(),
+      providerNativeReplyId:message.id===id?message.id:undefined,
+      sourcePacketComplete:message.id===id&&proofComplete&&!authoredInlineAttachmentAmbiguous&&attachmentFailures.length===0&&acc.plain.length<20_000&&!acc.html&&header(payload,"Message-ID")===messageId,
+      loadOriginalMime:message.id===id?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("GMAIL",message.id,token):undefined,
+    });
+    if(clarification)return {ok:true,ingested:!clarification.duplicate};
+  }
   const supplierReply = await ingestSupplierReply(supplierPacket);
   if (supplierReply.handled) {
     if (supplierReply.enqueueFailed) {
@@ -1196,6 +1205,15 @@ async function graphIngest(token: string, message: GraphMessage, mailboxContext:
   if(reset === "retry") throw new Error("TERMINAL_RESET_SOURCE_RETRY");
   if(reset !== "none") return {ingested:reset === "retained",ignored:reset === "duplicate",
     outcome:reset === "duplicate"?"DUPLICATE":"OTHER",attachmentsProcessed:accepted.length,attachmentsFailed:0};
+  if(mailboxContext?.role==="SALES"&&!mailboxContext.trial){
+    const clarification=await(await import("../procurement/nativeBuyerClarificationReply")).captureNativeBuyerClarificationReply({
+      ...supplierPacket,to:message.toRecipients?.length===1?singleMailboxCheckAddress(message.toRecipients[0]?.emailAddress?.address):null,
+      rawPlainBody:isHtml?null:message.body?.content??null,
+      sourcePacketComplete:!!message.id&&!isHtml&&message.body?.contentType?.toLowerCase()==="text"&&!message.ccRecipients?.length&&!message.bccRecipients?.length&&attachmentFailures.length===0&&bodyTextValue.length<20_000&&typeof message.hasAttachments==="boolean"&&message.hasAttachments===(accepted.length>0),
+      loadOriginalMime:message.id?async()=>(await import("../procurement/ordinaryMail")).fetchOriginalMime("MICROSOFT365",message.id!,token):undefined,
+    });
+    if(clarification)return {ingested:!clarification.duplicate,ignored:false,outcome:clarification.duplicate?"DUPLICATE":"OTHER",attachmentsProcessed:accepted.length,attachmentsFailed:attachmentFailures.length};
+  }
   const supplierReply = await ingestSupplierReply(supplierPacket);
   if (supplierReply.handled) {
     if (supplierReply.enqueueFailed) {
