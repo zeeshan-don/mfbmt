@@ -1,3 +1,4 @@
+import { BuyerClarificationConsent } from "@/components/buyer-clarification-consent";
 import {OnboardingSubmitForm} from "@/components/onboarding-submit-form";
 import Link from "next/link";
 import {db} from "@/lib/db";
@@ -251,6 +252,7 @@ export default async function OnboardingPage({searchParams}:{searchParams:Promis
       <Button variant="primary" size="sm">Start automatic supplier communication</Button>
     </OnboardingSubmitForm>:<p>Finish the two inboxes and business terms above first.</p>}
     </div></Card></section>
+   <BuyerClarificationConsent owner={owner} onboarding />
    <Card><CardHeader title="Ready to get started?" description="Confirm your actual business details, both inboxes, pricing, commercial terms and automatic supplier communication above."/>
     <div className="px-4 py-3 space-y-2">
     {!workerHealthy?<Notice tone="warn">Argus is checking its processing service. Contact your Argus support team if this persists. You do not need to configure a worker.</Notice>:null}

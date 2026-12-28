@@ -1,3 +1,4 @@
+import { BuyerClarificationConsent } from "@/components/buyer-clarification-consent";
 import Link from "next/link";
 import { db } from "@/lib/db";
 import { getCurrentOrganization } from "@/lib/organization";
@@ -919,6 +920,7 @@ export default async function SettingsPage({
         </Card>
       </section>
 
+      <BuyerClarificationConsent owner={user} />
       {platformAdmin?<section id="integrations" className="space-y-3">
         <h2 className="text-sm font-semibold text-ink">Other connections</h2>
         <p className="text-xs text-muted">
