@@ -36,7 +36,7 @@ const warehouseTimer:ToolSpec={type:"function",name:"schedule_warehouse_recheck"
 type Stored={calls?:number;nextAt?:string;boundMedia?:Record<string,string>;unknownStockCount?:number;probe?:unknown;probeRounds?:number;sourceVersion?:string;read?:boolean;demand?:boolean;stock?:boolean;pricedStock?:string;researched?:boolean;ranked?:string;rfq?:boolean;boundStockDraft?:string;uncheckedRows?:number;remainingInputs?:number;sourceAccountingUnverified?:boolean};
 import {restrictToRevisedRead,type NewRevisionRead} from "./caseCommercialRevision";
 import {protectBoundQuote} from "./caseIssuedQuote";
-import {caseWaitProofs,clarificationSent,clarificationCoversUnverifiedEvent,parkForPendingOwnerDecision,parkForVerifiedCounterRevision,parkForBoundCustomerQuote} from "./caseWait";
+import {caseWaitProofs,clarificationCoversUnverifiedEvent,parkForPendingOwnerDecision,parkForVerifiedCounterRevision,parkForBoundCustomerQuote} from "./caseWait";
 import {soleBuyerWorkbookCover} from "./buyerOfficeRequestScope";
 import {ordinaryOfferWorklist} from "./supplierOfferProgress";
 export const pausedIntakeActions=new Set(["read_request","inspect_original_attachment","record_case_disposition","save_extracted_demand"]);
@@ -240,7 +240,7 @@ export async function buildCaseFrame(tx:Tx,scope:Scope,j:CaseJob,m:Memory,paused
    const inspection=parseJson<{sourceVersion?:string;sourceInspectionDigest?:string;replyId?:string;complete?:boolean;ordinary?:boolean}>(x.decisionJson,{});
    // An incomplete/multifile/source-only quotation can still be inspected
    // through the current native event. Do not import its proposals as firm rows.
-   if(inspection.complete!==true&&inspection.sourceVersion&&/^[a-f0-9]{64}$/.test(inspection.sourceVersion)&&inspection.sourceInspectionDigest&&inspection.replyId&&!m.history.some(h=>h.event===x.id&&h.version===inspection.sourceVersion&&h.action==="read_supplier_source_observations")&&!await clarificationSent(tx,tenant,enq,x,m.history)){
+   if(inspection.complete!==true&&inspection.sourceVersion&&/^[a-f0-9]{64}$/.test(inspection.sourceVersion)&&inspection.sourceInspectionDigest&&inspection.replyId&&!m.history.some(h=>h.event===x.id&&h.version===inspection.sourceVersion&&h.action==="read_supplier_source_observations")){
     const service=await import("./supplierReplySourceInspection");
     add(x.id,inspection.sourceVersion,"supplier",[service.readSupplierSourceObservationsTool]);
    }
