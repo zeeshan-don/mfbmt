@@ -27,6 +27,7 @@ import {authorizeCaseOriginalSelection} from "./caseOriginalEvidence";
 import {caseTriageKey} from "./caseTriage";
 import {recovery} from "./caseRecovery";
 import {resumeQueuedNegotiation,negotiationSentAfterCommercialGap} from "./caseQueuedNegotiation";
+import {committedBuyerRecoveryCandidate} from "./committedBuyerDraftRecovery";
 
 type Tx=Prisma.TransactionClient;
 const ownerKey=(id:string)=>"procurement.case.v2:"+id;
@@ -122,7 +123,57 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
  });if(elected==="CORRUPT_OWNERSHIP")return parkedAnswer(elected);
  if(!elected)return parkedAnswer("AUTHORIZED_NEUTRAL_SOURCE_REQUIRED");
  const answer=(s:string)=>({ok:true,message:"Unified procurement case: "+s});
- const saved=await locked(tx=>setting(tx,tenant,key));const parked=memory(saved?.value);if(parked?.held)return answer(parked.last);if(parked?.claim){const message="Case is held by another active lease; retry this wake without repeating its work.";return {ok:false,message,failure:{kind:"TEMPORARY" as const,retry:true,message}};}
+ const saved=await locked(tx=>setting(tx,tenant,key));const parked=memory(saved?.value);
+ if(parked?.held){
+  // A previously billed, exact buyer purchase-draft decision is the only
+  // possible re-entry here. It cannot create another sales order, select new
+  // terms, spend, dispatch or authorize purchases. All other holds remain set.
+  if(enabled()&&["PROCUREMENT_AGENT_BUYER","EXTRACT_ENQUIRY"].includes(kind)&&["TOOL_UNCERTAIN","EFFECT_RECONCILIATION_REQUIRED"].includes(parked.last)){
+   const cfg=cfgFor("planner");
+   if(cfg){
+    const resumed=await locked(async tx=>{
+     const m=memory((await setting(tx,tenant,key))?.value);if(!m||!m.pending?.decision||!(await policy(tx)).success)return null;
+     const c=await committedBuyerRecoveryCandidate(tx,sc,j,m,true);if(!c)return null;
+     const token=randomUUID(),decision=m.pending.decision;
+     // Keep the old claim and effect proof in this one-shot journal. The
+     // existing native CaseStep consumes the identical settled decision.
+     await tx.appSetting.create({data:{organizationId:tenant,key:c.recoveryKey,value:JSON.stringify({v:1,priorClaim:c.oldClaim,claim:token,job:j.jobId,attempt:j.attempt,event:c.pick.event.id,sourceVersion:c.pick.event.version,intent:c.pick.intent,order:c.orderId,state:"EXECUTING"})}});
+     await write(tx,tenant,c.markerKey,{claim:token,done:false});
+     delete m.held;m.claim=token;m.revision++;m.pending={...m.pending,job:j.jobId,attempt:j.attempt};
+     await write(tx,tenant,key,m);
+     await tx.sourcingEvent.create({data:{organizationId:tenant,enquiryId:sc.enquiry,type:"PROC_CASE_COMMITTED_BUYER_DRAFT_RECOVERY",payloadJson:JSON.stringify({priorClaim:c.oldClaim,claim:token,order:c.orderId,intent:c.pick.intent,providerInvoked:false,retainedCalls:m.calls,retainedCharge:m.charge})}});
+     await tx.sourcingEvent.create({data:{organizationId:tenant,enquiryId:sc.enquiry,type:"PROC_CASE_TOOL_INTENT",payloadJson:JSON.stringify({claim:token,event:c.pick.event.id,sourceVersion:c.pick.event.version,tool:c.pick.call.name,intent:c.pick.intent,recovery:true})}});
+     return {...c,token,decision};
+    });
+    if(resumed){
+     try{
+      const reply:Reply={...resumed.decision,usage:null,items:[]};
+      const result=await executeNativeCaseAction(j,resumed.pick,cfg,reply,true);
+      const completed=await locked(async tx=>{
+       const m=memory((await setting(tx,tenant,key))?.value);if(!m||m.claim!==resumed.token||m.pending?.stage!=="EXECUTING")return false;
+       if(!result.outcome.ok||result.outcome.code!=="ACCEPTED_ORDER_AND_PURCHASE_APPROVALS_PREPARED"||result.outcome.refs[0]!==resumed.orderId)return false;
+       const [order,pos]=await Promise.all([tx.salesOrder.findFirst({where:{organizationId:tenant,enquiryId:sc.enquiry,id:resumed.orderId},include:{lines:true}}),tx.purchaseOrder.findMany({where:{organizationId:tenant,salesOrderId:resumed.orderId},include:{lines:true}})]);
+       if(!order||!pos.length||new Set(pos.map(p=>p.supplierId)).size!==pos.length||pos.some(p=>p.status!=="AWAITING_APPROVAL"||p.sentAt||!result.outcome.refs.includes(p.id))||result.outcome.refs.length!==pos.length+1)return false;
+       for(const p of pos){if(!await tx.approval.findFirst({where:{organizationId:tenant,enquiryId:sc.enquiry,entityId:p.id,type:"SUPPLIER_PO",status:"PENDING",invalidatedAt:null,contentHash:{not:null},boundMailboxRole:"PROCUREMENT",boundRecipient:{not:null}}}))return false;}
+       for(const l of order.lines){const rows=pos.flatMap(p=>p.lines.filter(x=>x.salesOrderLineId===l.id));if(!rows.reduce((n,x)=>n.plus(x.quantity),l.procureQuantity.minus(l.procureQuantity)).equals(l.procureQuantity))return false;}
+       if(pos.some(p=>p.lines.some(l=>!order.lines.some(x=>x.id===l.salesOrderLineId))))return false;
+       const receipt={targetLines:[],event:resumed.pick.event.id,version:resumed.pick.event.version,action:resumed.pick.operation.spec.name,code:result.outcome.code,ok:true,refs:result.outcome.refs};
+       m.history=[...m.history,receipt].slice(-96);m.last=receipt.code;m.lastWake=j.jobId;m.revision++;delete m.claim;delete m.pending;delete m.eventFingerprint;delete m.activeEventContinuation;delete m.lastProof;
+       await write(tx,tenant,key,m);await write(tx,tenant,resumed.markerKey,{done:true,code:receipt.code,refs:receipt.refs});
+       await write(tx,tenant,resumed.recoveryKey,{v:1,priorClaim:resumed.oldClaim,claim:resumed.token,job:j.jobId,intent:resumed.pick.intent,order:resumed.orderId,state:"FINISHED",refs:receipt.refs});
+       await tx.sourcingEvent.create({data:{organizationId:tenant,enquiryId:sc.enquiry,type:"PROC_CASE_TOOL_RESULT",payloadJson:JSON.stringify({claim:resumed.token,tool:resumed.pick.call.name,code:receipt.code,intent:resumed.pick.intent,refs:receipt.refs,recovery:true})}});
+       return true;
+      });
+      if(completed)return answer(result.outcome.code);
+     }catch{/* A new interruption or any scope mismatch stays on the safety hold. */}
+     await locked(async tx=>{const m=memory((await setting(tx,tenant,key))?.value);if(m?.claim===resumed.token){m.held=true;m.last="TOOL_UNCERTAIN";m.revision++;await write(tx,tenant,key,m);await tx.sourcingEvent.create({data:{organizationId:tenant,enquiryId:sc.enquiry,type:"PROC_CASE_HELD",payloadJson:JSON.stringify({claim:resumed.token,why:"TOOL_UNCERTAIN",recovery:true})}});}});
+     return answer("TOOL_UNCERTAIN");
+    }
+   }
+  }
+  return answer(parked.last);
+ }
+ if(parked?.claim){const message="Case is held by another active lease; retry this wake without repeating its work.";return {ok:false,message,failure:{kind:"TEMPORARY" as const,retry:true,message}};}
  if(parked?.last==="WAITING"&&parked.lastWake===j.jobId)return answer("ALREADY_WAITING");
  const configurationHold=async(role:"planner"|"governor")=>{
   const codes=nativeModelPreflight(role);if(!codes.length)codes.push("MODEL_ROUTE_NOT_AVAILABLE");
@@ -355,6 +406,12 @@ export async function runAgentFirstCase(j:CaseJob,kind:string){
  if(verdict==="CASE_MODEL_RATE_LIMIT_RETRY"){const m=await locked(load);return rateLimitRetry(m.modelRateLimit?.notBefore??Date.now());}
  if(verdict==="CASE_MODEL_RATE_LIMIT_EXHAUSTED"){const message="Unified procurement case: CASE_MODEL_RATE_LIMIT_EXHAUSTED";return {ok:false as const,message,failure:{kind:"TEMPORARY" as const,retry:false,message}};}
  if(verdict==="CASE_BUDGET_WAIT"){const message="Unified procurement case: CASE_BUDGET_WAIT (budget or configured call limit reached; no uncertain tool effect)";return {ok:false as const,message,failure:{kind:"TEMPORARY" as const,retry:true,message}};}
+  if(verdict==="TOOL_UNCERTAIN")await locked(async tx=>{
+  const m=memory((await setting(tx,tenant,key))?.value);if(!m)return;
+  const c=await committedBuyerRecoveryCandidate(tx,sc,j,m,false);if(!c)return;
+  // A single exact worker wake, not a new model invocation or blanket retry.
+  await enqueueJob({type:"PROCUREMENT_AGENT_BUYER",payload:{enquiryId:j.enquiryId,eventId:c.pick.event.id},idempotencyKey:"committed-buyer-recovery:"+c.pick.intent,runAfter:new Date()},tx);
+ });
  if(verdict==="TURN_LIMIT"||verdict==="CASE_SNAPSHOT_SUPERSEDED")await locked(async tx=>{const m=await load(tx);if(!m.held&&!m.claim&&!await setting(tx,tenant,"procurement.workbook.research-promotion.v1:"+j.enquiryId))await enqueueJob({type:"EXTRACT_ENQUIRY",payload:{enquiryId:j.enquiryId},idempotencyKey:"case-continuation:"+j.enquiryId+":"+m.revision,runAfter:new Date(Date.now()+1000)},tx)});
  return answer(verdict);
 }

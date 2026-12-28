@@ -141,6 +141,8 @@ export function exactRecoveryBuyerEvidence(s:ValidScope){
  if(nums.length!==1)return false;const q=s.q;
  return nativePurchase(s,{sourceVersion:s.s.hash,quoteVersion:q.version,quoteNumber:q.quoteNumber,poNumber:nums[0].slice(11),currency:q.currency,payment:q.paymentTerms,delivery:q.deliveryTerms,address:q.deliveryAddress,taxAmount:q.taxAmount,lines:q.items.map((l,i)=>({lineRef:"QT-ITEM-"+(i+1),description:l.description,quantity:l.quantity,unit:l.unit,unitPrice:l.unitPrice}))})?.exact===true;
 }
+/** Only a previously converted exact issued-email acceptance with its own committed SO link is eligible for the dedicated local draft recovery. The pending stale-hold predicate above is unchanged. */
+export function exactCommittedIssuedBuyerEvidence(s:ValidScope){return s.review.status==="CONVERTED"&&!!s.review.salesOrderId&&/^[a-f0-9]{64}$/.test(s.s.domainProof??"")&&explicitWholeQuote(s);}
 type State={email?:boolean;phase:"NEW"|"ACCEPTED"|"DRAFTED"|"COUNTER";counter?:{id?:string;call:string;args:string;code:string};calls:number;ids:string[];terminal?:{id?:string;call:string;review:string}};
 export const caseBuyerTools=[read,save,explicit,counter,prepare];
 /** Same scope-bound redacted packet used by explicit read and subsequent verified-read frames. */
