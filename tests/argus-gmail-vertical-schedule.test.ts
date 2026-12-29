@@ -26,7 +26,7 @@ it("retains every Gmail plain-text RFQ cell through authorized native scheduled 
   const subject="Synthetic vertical RFQ";
   const now=Date.now();
   const externalId="<vertical-rfq@body-schedule.example>";
-  const providerReads: string[]=[];
+  const providerReads: string[]=[]; let historyUpper="1000";
   const blockedCalls: string[]=[];
   const literal=parsePlaintextDemandTable(retainedBody);expect(literal.scope).toBe("recognized");expect(literal.rows).toHaveLength(27);
   const sourceRows=literal.rows.map(r=>r.sourceLine),modelCalls:string[]=[];
@@ -55,8 +55,9 @@ it("retains every Gmail plain-text RFQ cell through authorized native scheduled 
     }
     const path=url.pathname.slice(base.length);
     providerReads.push(role+":"+path);
-    if(path==="profile") return Response.json({emailAddress:role==="sales"?sales:procurement,historyId:"1000"});
-    if(path==="messages") return Response.json({messages:role==="sales"?[{id:"vertical-rfq"}]:[]});
+    if(path==="profile") return Response.json({emailAddress:role==="sales"?sales:procurement,historyId:historyUpper});
+    if(path==="history") return Response.json({history:role==="sales"?[{messagesAdded:[{message:{id:"deleted-before-fetch"}},{message:{id:"vertical-rfq"}}]}]:[]});
+    if(path==="messages/deleted-before-fetch" && role==="sales") return Response.json({error:{code:404,status:"NOT_FOUND",message:"Requested entity was not found."}},{status:404});
     if(path==="messages/vertical-rfq" && role==="sales") return Response.json({
       id:"vertical-rfq",threadId:"vertical-rfq",internalDate:String(now),labelIds:["INBOX"],
       payload:{mimeType:"text/plain",headers:[
@@ -73,10 +74,20 @@ it("retains every Gmail plain-text RFQ cell through authorized native scheduled 
       await db.appSetting.create({data:{organizationId,key:"procurement.agent.v1",value:JSON.stringify(policy)}});
       for(const [role,address,token] of [["SALES",sales,"isolated-sales"],["PROCUREMENT",procurement,"isolated-procurement"]] as const) {
         await saveMailboxConnection({role,provider:"GMAIL",address,status:"CONNECTED",
-          config:{accountEmail:address,googleSubject:"synthetic-"+role,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},
+          config:{accountEmail:address,historyId:"900",initialSyncCompleted:true,googleSubject:"synthetic-"+role,grantedScopes:["https://www.googleapis.com/auth/gmail.readonly"]},
           secrets:{ACCESS_TOKEN:token,EXPIRES_AT:String(now+3600000)}});
       }
-      expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true,processed:1,failed:0});
+      expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true,processed:1,skipped:1,failed:0});
+      expect(await db.auditLog.count({where:{action:"email.gmail_message_unavailable"}})).toBe(1);
+      const missingAudit=await db.auditLog.findFirstOrThrow({where:{action:"email.gmail_message_unavailable"}});
+      expect(JSON.parse(missingAudit.metaJson)).toMatchObject({nativeMessageId:"deleted-before-fetch",role:"SALES",httpStatus:404,code:"NOT_FOUND"});
+      expect(JSON.parse((await db.mailboxConnection.findFirstOrThrow({where:{role:"SALES"}})).configJson)).toMatchObject({historyId:"1000",gmailSplitContinuation:null});
+      historyUpper="1100";
+      expect(await syncEmailIntake({trigger:"poll"})).toMatchObject({ok:true,processed:0,skipped:2,failed:0});
+      expect(JSON.parse((await db.mailboxConnection.findFirstOrThrow({where:{role:"SALES"}})).configJson)).toMatchObject({historyId:"1100",gmailSplitContinuation:null});
+      expect(await db.auditLog.count({where:{action:"email.gmail_message_unavailable"}})).toBe(1);
+      expect(await db.message.count({where:{externalMessageId:externalId}})).toBe(1);
+      expect(providerReads.filter(p=>p.endsWith(":messages"))).toEqual([]);
       const message=await db.message.findFirstOrThrow({where:{externalMessageId:externalId}});
       expect(message.body===retainedBody).toBe(true);
       expect(JSON.parse(message.bodyTablesJson??"[]")).toEqual([]);

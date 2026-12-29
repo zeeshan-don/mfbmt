@@ -133,3 +133,18 @@ it("ingests new Sales history through the real sync entry point while old pages 
     }) }),
   }));
 });
+
+it.each([503,401,404])("preserves exact pending history on HTTP %i without definitive NOT_FOUND", async status => {
+  m.rows.mockResolvedValue([row("SALES",sales,{historyId:"90",initialSyncCompleted:true})]);
+  const fetchMock=vi.mocked(fetch),original=fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async(input,init)=>{
+    const url=new URL(String(input));
+    if(url.pathname.endsWith("/history"))return Response.json({history:[{messagesAdded:[{message:{id:"uncertain"}},{message:{id:"customer1"}}]}]});
+    if(url.pathname.endsWith("/uncertain"))return new Response("unstructured gateway response",{status});
+    return original(input,init);
+  });
+  const result=await syncEmailIntake({trigger:"poll"});
+  expect(result).toMatchObject({ok:false,processed:0,failed:1});
+  expect(m.inbound).not.toHaveBeenCalled();
+  expect(m.persist).toHaveBeenCalledWith(expect.objectContaining({config:expect.objectContaining({historyId:"90",gmailSplitContinuation:expect.objectContaining({pending:["uncertain","customer1"]})})}));
+});

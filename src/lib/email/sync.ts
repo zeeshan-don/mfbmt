@@ -515,7 +515,30 @@ async function gmailMessage(
     const body = await response.text().catch(() => "");
     let detail = body.trim();
     try {
-      const json = JSON.parse(detail) as { error?: { message?: string; errors?: Array<{ message?: string; reason?: string }> } };
+      const json = JSON.parse(detail) as { error?: { code?: number; status?: string; message?: string; errors?: Array<{ message?: string; reason?: string }> } };
+      // Account-verified split polling can encounter a history/list entry whose
+      // exact message has subsequently been deleted. Only a structured provider
+      // NOT_FOUND for this individual GET is terminal; page, identity, auth,
+      // transient and malformed failures still retain the checkpoint.
+      if (response.status === 404 && json.error?.code === 404 &&
+          (json.error.status === "NOT_FOUND" || json.error.errors?.some(e => e.reason === "notFound")) &&
+          mailboxContext?.connectionId && !mailboxContext.trial) {
+        const organizationId = await requireTenantId();
+        const { createHash } = await import("node:crypto");
+        const evidence = createHash("sha256").update(JSON.stringify([mailboxContext.connectionId, mailboxContext.address.trim().toLowerCase(), id])).digest("hex");
+        const where = { organizationId, action: "email.gmail_message_unavailable", entityType: "MailboxConnection", entityId: evidence };
+        // The surrounding tenant mailbox poll is serialized. Commit evidence
+        // before acknowledging this missing ID; if the audit cannot be written,
+        // the failure is retained and the same exact ID is retried.
+        try {
+          if (!await db.auditLog.findFirst({ where, select: { id: true } })) {
+            await db.auditLog.create({ data: { ...where, actorLabel: "system", metaJson: JSON.stringify({ connectionId: mailboxContext.connectionId, role: mailboxContext.role, provider: "GMAIL", nativeMessageId: id, httpStatus: 404, code: "NOT_FOUND" }) } });
+          }
+          return { ok: true, ingested: false };
+        } catch {
+          return { ok: false, error: "Gmail message unavailable; durable diagnostic could not be saved." };
+        }
+      }
       detail =
         json?.error?.message ||
         json?.error?.errors?.[0]?.message ||
